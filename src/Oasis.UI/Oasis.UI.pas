@@ -34,8 +34,6 @@ type
     procedure Queue(AProc: TProc);
     { Run AProc on the main thread and block until it completes. }
     procedure Sync(AProc: TProc);
-    { Thread id AProc closures are marshaled to (the id captured at creation). }
-    function  MainThreadID: TThreadID;
   end;
 
   TUIInvokerPlugin = class(TOasisPlugin)
@@ -48,22 +46,12 @@ implementation
 
 type
   TUIInvokerImpl = class(TInterfacedObject, IUIInvoker)
-  strict private
-    FMainThreadID: TThreadID;
   public
-    constructor Create;
     procedure Queue(AProc: TProc);
     procedure Sync(AProc: TProc);
-    function  MainThreadID: TThreadID;
   end;
 
 { TUIInvokerImpl }
-
-constructor TUIInvokerImpl.Create;
-begin
-  inherited Create;
-  FMainThreadID := TThread.CurrentThread.ThreadID;   { the thread that mounts }
-end;
 
 procedure TUIInvokerImpl.Queue(AProc: TProc);
 begin
@@ -81,11 +69,6 @@ begin
     begin
       AProc;
     end);
-end;
-
-function TUIInvokerImpl.MainThreadID: TThreadID;
-begin
-  Result := FMainThreadID;
 end;
 
 { TUIInvokerPlugin }

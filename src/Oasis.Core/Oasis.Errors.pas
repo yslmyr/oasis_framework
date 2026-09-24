@@ -13,22 +13,6 @@ type
 
   EOasisServiceNotFound = class(EOasisError);
 
-  EOasisDependencyCycle = class(EOasisError)
-  strict private
-    FCyclePath: string;
-  public
-    constructor Create(const AMessage, ACyclePath: string);
-    property CyclePath: string read FCyclePath;
-  end;
-
-  EOasisPluginActivateError = class(EOasisError)
-  strict private
-    FPluginName: string;
-  public
-    constructor Create(const APluginName, AInnerMessage: string);
-    property PluginName: string read FPluginName;
-  end;
-
   { Base for aggregated multi-failure errors (dispose / event dispatch). }
   EOasisAggregateError = class abstract (EOasisError)
   strict private
@@ -58,25 +42,6 @@ type
   EOasisServiceFactoryError = class(EOasisError);
 
 implementation
-
-{ EOasisDependencyCycle }
-
-constructor EOasisDependencyCycle.Create(const AMessage, ACyclePath: string);
-begin
-  inherited Create(AMessage);
-  FCyclePath := ACyclePath;
-end;
-
-{ EOasisPluginActivateError }
-
-constructor EOasisPluginActivateError.Create(const APluginName, AInnerMessage: string);
-begin
-  if AInnerMessage <> '' then
-    inherited CreateFmt('Plugin "%s" failed to activate: %s', [APluginName, AInnerMessage])
-  else
-    inherited CreateFmt('Plugin "%s" failed to activate', [APluginName]);
-  FPluginName := APluginName;
-end;
 
 { EOasisAggregateError }
 

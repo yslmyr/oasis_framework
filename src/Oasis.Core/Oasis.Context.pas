@@ -112,7 +112,6 @@ type
     function  CreateEventBus(AParent: IEventBus): IEventBus;
   public
     constructor Create(const AName: string; AParent: IContext = nil);
-    class function  EventBusFactory: TEventBusFactory; static;
     class procedure SetEventBusFactory(AFactory: TEventBusFactory); static;
     destructor Destroy; override;
     function  Parent: IContext;
@@ -181,11 +180,6 @@ begin
     Result := LFactory(FContextEffects, LParentBus)
   else
     Result := TEventBus.Create(FContextEffects, LParentBus);
-end;
-
-class function TContext.EventBusFactory: TEventBusFactory;
-begin
-  Result := GEventBusFactory;
 end;
 
 class procedure TContext.SetEventBusFactory(AFactory: TEventBusFactory);
@@ -324,19 +318,17 @@ begin
 end;
 
 procedure TContext.Plugin(const AName: string; AFn: TProc<IContext>);
-var
-  LFn: TProc<IContext>;
 begin
-  LFn := AFn;
-  MountUnderFreshFiber(AName, procedure(C: IContext) begin LFn(C); end, nil);
+  { AFn is stored and re-run by Reload; anonymous-method captures are
+    compiler-managed (refcounted), so passing the caller's closure directly is
+    safe - no wrapper needed. }
+  MountUnderFreshFiber(AName, AFn, nil);
 end;
 
 procedure TContext.Plugin(const AName: string; AFn: TFunc<IContext, TDisposer>);
-var
-  LFn: TFunc<IContext, TDisposer>;
 begin
-  LFn := AFn;
-  MountUnderFreshFiber(AName, nil, LFn);
+  { Same direct-pass reasoning as the TProc overload above. }
+  MountUnderFreshFiber(AName, nil, AFn);
 end;
 
 function TContext.Fork(const AName: string): IContext;

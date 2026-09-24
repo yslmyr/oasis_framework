@@ -12,14 +12,6 @@ uses
   Oasis.Types, Oasis.Context, Oasis.Inject;
 
 type
-  TPluginDescriptor = record
-    Name: string;
-    Version: string;
-    Inject: TArray<TGUID>;
-    constructor Create(const AName: string; const AVersion: string = '';
-      const AInject: TArray<TGUID> = nil);
-  end;
-
   { Convenience base implementing IPlugin. Call AddInject(<service GUID>) in the
     constructor to declare dependencies; override Apply. }
   TOasisPlugin = class(TInterfacedObject, IPlugin)
@@ -39,16 +31,6 @@ type
   end;
 
 implementation
-
-{ TPluginDescriptor }
-
-constructor TPluginDescriptor.Create(const AName, AVersion: string;
-  const AInject: TArray<TGUID>);
-begin
-  Name := AName;
-  Version := AVersion;
-  Inject := AInject;
-end;
 
 { TOasisPlugin }
 

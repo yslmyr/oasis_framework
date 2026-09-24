@@ -60,7 +60,7 @@ begin
   LThread.Free;
 
   Assert.IsTrue(LDone, 'queued closure never ran (pump timeout)');
-  Assert.AreEqual(LInvoker.MainThreadID, LSeen, 'closure ran on the wrong thread');
+  Assert.AreEqual(MainThreadID, LSeen, 'closure ran on the wrong thread');
   Ctx.Dispose;
 end;
 
@@ -104,7 +104,7 @@ begin
   LThread.Free;
 
   Assert.IsTrue(LDone, 'Sync returned before the closure ran');
-  Assert.AreEqual(LInvoker.MainThreadID, LSeen, 'closure ran on the wrong thread');
+  Assert.AreEqual(MainThreadID, LSeen, 'closure ran on the wrong thread');
   Ctx.Dispose;
 end;
 

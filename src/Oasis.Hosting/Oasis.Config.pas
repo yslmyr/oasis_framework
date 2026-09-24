@@ -58,10 +58,10 @@ type
   strict private
     FPath: string;
     FEnv: string;
-    procedure LoadSection(AImpl: TObject; ASection: TObject);
   public
-    constructor Create(const APath: string); overload;
-    constructor Create(const APath, AEnv: string); overload;
+    { AEnv = '' loads the base layer only; a non-empty AEnv merges that env
+      layer ON TOP (see the override semantics above). }
+    constructor Create(const APath: string; const AEnv: string = '');
     procedure Apply(const Ctx: IContext); override;
   end;
 
@@ -176,13 +176,6 @@ end;
 
 { TJsonConfigPlugin }
 
-constructor TJsonConfigPlugin.Create(const APath: string);
-begin
-  inherited Create('json-config');
-  FPath := APath;
-  FEnv := '';
-end;
-
 constructor TJsonConfigPlugin.Create(const APath, AEnv: string);
 begin
   inherited Create('json-config');
@@ -190,40 +183,39 @@ begin
   FEnv := AEnv;
 end;
 
-procedure TJsonConfigPlugin.LoadSection(AImpl: TObject; ASection: TObject);
-var
-  LImpl: TConfigImpl;
-  LSection: TJSONObject;
-  LPlugins, LConfigObj: TJSONObject;
-  LPair, LCfgPair: TJSONPair;
-  I, J: Integer;
-begin
-  LImpl := TConfigImpl(AImpl);
-  LSection := TJSONObject(ASection);
-  LPlugins := LSection.GetValue('plugins') as TJSONObject;
-  for I := 0 to LPlugins.Count - 1 do
-  begin
-    LPair := LPlugins.Pairs[I];
-    if not (LPair.JsonValue is TJSONObject) then
-      Continue;
-    LConfigObj := LPair.JsonValue as TJSONObject;
-    if LConfigObj.FindValue('disabled') <> nil then
-      LImpl.SetDisabled(LPair.JsonString.Value, LConfigObj.GetValue<Boolean>('disabled'));
-    LConfigObj := LConfigObj.FindValue('config') as TJSONObject;
-    if LConfigObj <> nil then
-      for J := 0 to LConfigObj.Count - 1 do
-      begin
-        LCfgPair := LConfigObj.Pairs[J];
-        LImpl.SetValue(LPair.JsonString.Value, LCfgPair.JsonString.Value,
-          LCfgPair.JsonValue.Value);
-      end;
-  end;
-end;
-
 procedure TJsonConfigPlugin.Apply(const Ctx: IContext);
 var
   LRoot, LEnvSection: TJSONObject;
   LImpl: TConfigImpl;
+
+  { Merge one layer of the "plugins" section - per-plugin "disabled" flag and
+    "config" key/values - into LImpl. }
+  procedure LoadSection(ASection: TJSONObject);
+  var
+    LPlugins, LConfigObj: TJSONObject;
+    LPair, LCfgPair: TJSONPair;
+    I, J: Integer;
+  begin
+    LPlugins := ASection.GetValue('plugins') as TJSONObject;
+    for I := 0 to LPlugins.Count - 1 do
+    begin
+      LPair := LPlugins.Pairs[I];
+      if not (LPair.JsonValue is TJSONObject) then
+        Continue;
+      LConfigObj := LPair.JsonValue as TJSONObject;
+      if LConfigObj.FindValue('disabled') <> nil then
+        LImpl.SetDisabled(LPair.JsonString.Value, LConfigObj.GetValue<Boolean>('disabled'));
+      LConfigObj := LConfigObj.FindValue('config') as TJSONObject;
+      if LConfigObj <> nil then
+        for J := 0 to LConfigObj.Count - 1 do
+        begin
+          LCfgPair := LConfigObj.Pairs[J];
+          LImpl.SetValue(LPair.JsonString.Value, LCfgPair.JsonString.Value,
+            LCfgPair.JsonValue.Value);
+        end;
+    end;
+  end;
+
 begin
   if not TFile.Exists(FPath) then
     raise EOasisConfigError.CreateFmt('Config file not found: %s', [FPath]);
@@ -240,14 +232,14 @@ begin
 
     LImpl := TConfigImpl.Create;
     try
-      LoadSection(LImpl, LRoot);   { base layer }
+      LoadSection(LRoot);   { base layer }
       if FEnv <> '' then
       begin
         LEnvSection := nil;
         if LRoot.FindValue('env') is TJSONObject then
           LEnvSection := (LRoot.FindValue('env') as TJSONObject).FindValue(FEnv) as TJSONObject;
         if LEnvSection <> nil then
-          LoadSection(LImpl, LEnvSection)   { env layer ON TOP (overrides) }
+          LoadSection(LEnvSection)   { env layer ON TOP (overrides) }
         else
           raise EOasisConfigError.CreateFmt('Config env layer not found: %s (%s)', [FPath, FEnv]);
       end;

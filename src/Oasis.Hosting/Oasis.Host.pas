@@ -5,12 +5,16 @@
   'kind:name' routing; bare name uses the first loader. Fires lifecycle events.
   Dependency ordering is resolved at runtime: a plugin activates as soon as its
   declared service GUIDs are resolvable; every service registration triggers a
-  rescan. }
+  rescan.
+
+  THREADING: single-threaded by contract - all Host/Context mutations (Mount,
+  service registration, rescan, cascade) happen on one thread. Registering
+  services from worker threads requires external serialization by the caller. }
 
 interface
 
 uses
-  System.SysUtils, System.SyncObjs, System.Generics.Collections,
+  System.SysUtils, System.Generics.Collections,
   Oasis.Types, Oasis.Errors, Oasis.Context, Oasis.Plugin, Oasis.Loader,
   Oasis.Config;
 
@@ -26,7 +30,6 @@ type
     FRoot: IContext;
     FLoaders: TList<IPluginLoader>;
     FPending: TList<IPlugin>;
-    FPendingLock: TCriticalSection;
     FFailed: TList<string>;
     FActive: TList<IPlugin>;
     FStarted: Boolean;
@@ -67,7 +70,6 @@ begin
   FRoot := TContext.Create('host');
   FLoaders := TList<IPluginLoader>.Create;
   FPending := TList<IPlugin>.Create;
-  FPendingLock := TCriticalSection.Create;
   FFailed := TList<string>.Create;
   FActive := TList<IPlugin>.Create;
   FRoot.Services.SetOnServiceAdded(OnServiceAdded);
@@ -88,7 +90,6 @@ begin
   FActive.Free;
   FFailed.Free;
   FPending.Free;
-  FPendingLock.Free;
   FLoaders.Free;
   inherited Destroy;
 end;
@@ -156,19 +157,14 @@ var
   I: Integer;
   LPlugin: IPlugin;
 begin
-  { Snapshot under lock, then process OUTSIDE the lock: DoActivate may register
-    services, which re-enters RescanPending via OnServiceAdded. TCriticalSection
-    is not recursive, so we must not hold it across DoActivate. }
+  { Snapshot-and-clear, then process: DoActivate may register services, which
+    re-enters RescanPending via OnServiceAdded - the snapshot keeps each pass
+    working on a stable list while re-entrant passes pick up later arrivals. }
   LSnap := TList<IPlugin>.Create;
   try
-    FPendingLock.Enter;
-    try
-      for I := 0 to FPending.Count - 1 do
-        LSnap.Add(FPending[I]);
-      FPending.Clear;
-    finally
-      FPendingLock.Leave;
-    end;
+    for I := 0 to FPending.Count - 1 do
+      LSnap.Add(FPending[I]);
+    FPending.Clear;
 
     for I := 0 to LSnap.Count - 1 do
     begin
@@ -186,14 +182,7 @@ begin
         end;
       end
       else
-      begin
-        FPendingLock.Enter;
-        try
-          FPending.Add(LPlugin);
-        finally
-          FPendingLock.Leave;
-        end;
-      end;
+        FPending.Add(LPlugin);
     end;
   finally
     LSnap.Free;
@@ -233,12 +222,7 @@ begin
           if FRoot.Unload(LPlugin.PluginName) then
           begin
             FActive.Remove(LPlugin);
-            FPendingLock.Enter;
-            try
-              FPending.Add(LPlugin);
-            finally
-              FPendingLock.Leave;
-            end;
+            FPending.Add(LPlugin);
           end;
           Break;   { next dependent }
         end;
@@ -277,14 +261,7 @@ begin
     end;
   end
   else
-  begin
-    FPendingLock.Enter;
-    try
-      FPending.Add(APlugin);
-    finally
-      FPendingLock.Leave;
-    end;
-  end;
+    FPending.Add(APlugin);
 end;
 
 procedure THost.Mount(const ASource: string);
@@ -321,14 +298,9 @@ function THost.PendingPlugins: TArray<string>;
 var
   I: Integer;
 begin
-  FPendingLock.Enter;
-  try
-    SetLength(Result, FPending.Count);
-    for I := 0 to FPending.Count - 1 do
-      Result[I] := FPending[I].PluginName;
-  finally
-    FPendingLock.Leave;
-  end;
+  SetLength(Result, FPending.Count);
+  for I := 0 to FPending.Count - 1 do
+    Result[I] := FPending[I].PluginName;
 end;
 
 function THost.PluginState(const APluginName: string): TFiberState;

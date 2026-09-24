@@ -90,7 +90,7 @@
 | | `Oasis.Context` | `IContext` + `TContext`（上下文树、Fork、生命周期） |
 | | `Oasis.Services` | `IServiceRegistry`（GUID 注册/查询/依赖声明） |
 | | `Oasis.Events` | `IEventBus`：emit/serial/waterfall（同步）+ On 注册 |
-| | `Oasis.Plugin` | `IPlugin`、`TPluginDescriptor` |
+| | `Oasis.Plugin` | `IPlugin`、`TOasisPlugin` 基类 |
 | **Oasis.Hosting** | `Oasis.Loader` | `IPluginLoader` 抽象 + `TInProcPluginLoader` |
 | | `Oasis.Host` | `THost`：编目、依赖排序、挂载/销毁编排 |
 | **Oasis.Otl**（二期） | `Oasis.OtlEvents` | OTL `IOmniFuture` 实现的 parallel/serial 异步分发 |
@@ -410,8 +410,6 @@ type
 ```pascal
 EOasisError                  // 基类
   EOasisServiceNotFound      // Get<T> 缺失
-  EOasisDependencyCycle      // 拓扑排序检测到环
-  EOasisPluginActivateError  // 插件 Apply 抛异常（带插件名 + 内层异常）
   EOasisDisposeError         // 聚合的 cleanup 失败（带 TList<Exception>）
   EOasisEventError           // 聚合的监听器失败
   EOasisLoaderError          // 加载器解析/卸载失败
@@ -447,7 +445,7 @@ oasis-framework/
 │   │   ├── Oasis.Context.pas       (IContext / TContext)
 │   │   ├── Oasis.Services.pas      (IServiceRegistry)
 │   │   ├── Oasis.Events.pas        (IEventBus：emit/serial/waterfall)
-│   │   └── Oasis.Plugin.pas        (IPlugin / TPluginDescriptor)
+│   │   └── Oasis.Plugin.pas        (IPlugin / TOasisPlugin)
 │   ├── Oasis.Hosting/              ← MVP
 │   │   ├── Oasis.Hosting.dpk
 │   │   ├── Oasis.Loader.pas        (IPluginLoader + TInProcPluginLoader)
