@@ -16,9 +16,15 @@ uses
 
 type
   TBplPluginLoader = class(TInterfacedObject, IPluginLoader)
+  private type
+    IBplFactorySlot = interface
+      function  CreatePlugin: IPlugin;
+      procedure Detach;
+    end;
   strict private type
     TBplEntry = record
       Factory: TPluginFactory;
+      Slot: IBplFactorySlot;
       Handle: NativeUInt;
     end;
   strict private
@@ -34,6 +40,69 @@ type
 
 implementation
 
+type
+  TBplFactorySlot = class(TInterfacedObject, TBplPluginLoader.IBplFactorySlot)
+  strict private
+    FLock: TCriticalSection;
+    FFact: IOasisPluginFactory;
+  public
+    constructor Create(const AFact: IOasisPluginFactory);
+    destructor Destroy; override;
+    function  CreatePlugin: IPlugin;
+    procedure Detach;
+  end;
+
+function MakeSlotFactory(const ASlot: TBplPluginLoader.IBplFactorySlot): TPluginFactory;
+begin
+  { Standalone function so the returned closure captures ONLY the host-side
+    slot, never TBplPluginLoader or the BPL-side IOasisPluginFactory. }
+  Result := function: IPlugin
+            begin
+              Result := ASlot.CreatePlugin;
+            end;
+end;
+
+{ TBplFactorySlot }
+
+constructor TBplFactorySlot.Create(const AFact: IOasisPluginFactory);
+begin
+  inherited Create;
+  FLock := TCriticalSection.Create;
+  FFact := AFact;
+end;
+
+destructor TBplFactorySlot.Destroy;
+begin
+  FFact := nil;
+  FLock.Free;
+  inherited Destroy;
+end;
+
+function TBplFactorySlot.CreatePlugin: IPlugin;
+var
+  LFact: IOasisPluginFactory;
+begin
+  FLock.Enter;
+  try
+    LFact := FFact;
+  finally
+    FLock.Leave;
+  end;
+  if LFact = nil then
+    raise EOasisLoaderError.Create('BPL plugin factory has been unloaded');
+  Result := LFact.CreatePlugin;
+end;
+
+procedure TBplFactorySlot.Detach;
+begin
+  FLock.Enter;
+  try
+    FFact := nil;
+  finally
+    FLock.Leave;
+  end;
+end;
+
 { TBplPluginLoader }
 
 constructor TBplPluginLoader.Create;
@@ -44,12 +113,17 @@ begin
 end;
 
 destructor TBplPluginLoader.Destroy;
+var
+  I: Integer;
 begin
-  { Release factory closures (and the factory objects they hold) while the BPLs
-    are still loaded. We deliberately do NOT UnloadPackage here: runtime BPL
-    unloading is fragile (plugin/factory objects may still reference BPL code
-    via their destructors) and BPLs are reclaimed at process exit. Call
+  { Release factory slots (and the BPL factory objects they hold) while the
+    BPLs are still loaded. We deliberately do NOT UnloadPackage here: runtime
+    BPL unloading is fragile (plugin/factory objects may still reference BPL
+    code via their destructors) and BPLs are reclaimed at process exit. Call
     Unload(factory) explicitly for a deliberate unload. }
+  for I := 0 to FEntries.Count - 1 do
+    if FEntries[I].Slot <> nil then
+      FEntries[I].Slot.Detach;
   FEntries.Clear;
   FEntries.Free;
   FLock.Free;
@@ -69,6 +143,7 @@ var
   LClass: TPersistentClass;
   LObj: TObject;
   LFact: IOasisPluginFactory;
+  LSlot: IBplFactorySlot;
   LEntry: TBplEntry;
 begin
   { source grammar: '<path-to-bpl>' or '<path>;factory=<ClassName>' - see the
@@ -84,6 +159,9 @@ begin
         'Malformed BPL source "%s" (only ";factory=<ClassName>" is supported after ";")',
         [ASource]);
     Delete(LFactoryName, 1, Length('factory='));
+    if LFactoryName = '' then
+      raise EOasisLoaderError.CreateFmt(
+        'Malformed BPL source "%s" (empty factory class name)', [ASource]);
   end
   else
   begin
@@ -102,8 +180,13 @@ begin
         [LPath, LFactoryName]);
     end;
   end;
-  LObj := LClass.Create;   { TInterfacedPersistent; once we hold it via the
-    interface below, refcounting owns it }
+  try
+    LObj := LClass.Create;   { TInterfacedPersistent; once we hold it via the
+      interface below, refcounting owns it }
+  except
+    UnloadPackage(LHandle);
+    raise;
+  end;
   if not Supports(LObj, IOasisPluginFactory, LFact) then
   begin
     LObj.Free;
@@ -111,11 +194,11 @@ begin
     raise EOasisLoaderError.CreateFmt('BPL "%s" factory does not implement IOasisPluginFactory',
       [ASource]);
   end;
+  LSlot := TBplFactorySlot.Create(LFact);
+  LFact := nil;
   LEntry.Handle := LHandle;
-  LEntry.Factory := function: IPlugin
-                    begin
-                      Result := LFact.CreatePlugin;
-                    end;
+  LEntry.Slot := LSlot;
+  LEntry.Factory := MakeSlotFactory(LSlot);
   FLock.Enter;
   try
     FEntries.Add(LEntry);
@@ -129,26 +212,47 @@ procedure TBplPluginLoader.Unload(const AFactory: TPluginFactory);
 var
   I: Integer;
   LHandle: NativeUInt;
+  LSlot: IBplFactorySlot;
   LFactory: TPluginFactory;
+  LFound: Boolean;
 begin
+  if not Assigned(AFactory) then
+    Exit;
+  LFound := False;
+  LHandle := 0;
+  LSlot := nil;
   FLock.Enter;
   try
     for I := 0 to FEntries.Count - 1 do
     begin
-      LFactory := FEntries[I].Factory;   // copy to local so '=' is not misparsed as a call
-      if LFactory = AFactory then
+      LFactory := FEntries[I].Factory;
+      { Compare the underlying anonymous-method interface pointers directly;
+        a bare "LFactory = AFactory" invokes both zero-arg TPluginFactory
+        functions and compares the returned IPlugin instances (always False!). }
+      if PPointer(@LFactory)^ = PPointer(@AFactory)^ then
       begin
         LHandle := FEntries[I].Handle;
+        LSlot := FEntries[I].Slot;
         FEntries.Delete(I);
-        try
-          UnloadPackage(LHandle);
-        except
-        end;
-        Exit;
+        LFound := True;
+        Break;
       end;
     end;
   finally
     FLock.Leave;
+  end;
+  LFactory := nil;
+  if not LFound then
+    Exit;
+  { Release the BPL-side IOasisPluginFactory BEFORE UnloadPackage unmaps the BPL. }
+  if LSlot <> nil then
+    LSlot.Detach;
+  LSlot := nil;
+  try
+    UnloadPackage(LHandle);
+  except
+    on E: Exception do
+      raise EOasisLoaderError.CreateFmt('Failed to unload BPL package: %s', [E.Message]);
   end;
 end;
 

@@ -396,8 +396,25 @@ var
     Result := FHost.Root.Services.Get(ISuiteDashboardState) as ISuiteDashboardState;
   end;
 
+  procedure SetSettingsPrefix(const APrefix: string);
+  begin
+    (FHost.Root.Services.Get(ISuiteSettings) as ISuiteSettings).SetPrefix(APrefix);
+  end;
+
+  function InstantiateAndReadName(const AFactory: TPluginFactory): string;
+  var
+    LP: IPlugin;
+  begin
+    LP := AFactory();
+    Result := LP.PluginName;
+  end;
+
 var
-  LT1, LT2: string;
+  LT1, LT2, LDirectName: string;
+  LCacheBefore: Integer;
+  LDirectLoader: IPluginLoader;
+  LDirectFactory: TPluginFactory;
+  LDetachedRaised: Boolean;
 begin
   LOut := ExpandFileName(ExtractFilePath(ParamStr(0)) + 'bplsuite_selftest.txt');
   TFile.WriteAllText(LOut, 'BPL Suite selftest' + sLineBreak);
@@ -438,16 +455,21 @@ begin
       (LT1 <> LT2) and LT1.Contains('ACME-') and LT2.Contains('ACME-'));
 
     { 8: settings change event updates the dashboard live }
-    (FHost.Root.Services.Get(ISuiteSettings) as ISuiteSettings).SetPrefix('ZONE');
+    SetSettingsPrefix('ZONE');
     Pump(300);
     Check(8, 'settings change event updates dashboard prefix live',
       Dash.PrefixText.Contains('ZONE'));
 
-    { 9: unload the service module -> cascade: tabs vanish, UI pending }
-    FHost.Root.Unload('suite-core');
+    { 9: unload the service module via Host -> fiber + BPL unload + cascade:
+      tabs vanish, UI pending, BPL unmapped, factory unregistered, Inject cache cleared }
+    LCacheBefore := TOasisInjector.CacheCount;
+    FHost.Unload('suite-core');
     Pump(400);
-    Check(9, 'cascade on core unload: 2 pending, 0 tabs',
-      (Length(FHost.PendingPlugins) = 2) and (FViews.Count = 0));
+    Check(9, 'cascade + BPL unload: 2 pending, 0 tabs, BPL unmapped, Inject cache evicted',
+      (Length(FHost.PendingPlugins) = 2) and (FViews.Count = 0)
+      and (GetModuleHandle(PChar(ModulePath('SuiteCore'))) = 0)
+      and (GetClass('TSuiteCoreFactory') = nil)
+      and (TOasisInjector.CacheCount < LCacheBefore));
 
     { 10: re-load core in the SAME process (UnregisterClass + re-register):
       everything heals, fresh service instances }
@@ -456,6 +478,27 @@ begin
     Check(11, 'healed: no pending, 2 tabs again, fresh prefix default',
       (Length(FHost.PendingPlugins) = 0) and (FViews.Count = 2)
       and Dash.ClockText.Contains('ACME'));
+
+    { 12: verify TBplPluginLoader.Unload detaches TBplFactorySlot before UnloadPackage }
+    FHost.Unload('suite-core');
+    Pump(200);
+    LDirectLoader := TBplPluginLoader.Create;
+    LDirectFactory := LDirectLoader.Load(ModulePath('SuiteCore') + ';factory=TSuiteCoreFactory');
+    LDirectName := InstantiateAndReadName(LDirectFactory);
+    LDirectLoader.Unload(LDirectFactory);
+    LDetachedRaised := False;
+    try
+      LDirectFactory();
+    except
+      on EOasisLoaderError do
+        LDetachedRaised := True;
+    end;
+    LDirectFactory := nil;
+    LDirectLoader := nil;
+    Check(12, 'TBplPluginLoader.Unload detaches factory slot and unmaps BPL',
+      (LDirectName = 'suite-core')
+      and (GetModuleHandle(PChar(ModulePath('SuiteCore'))) = 0)
+      and LDetachedRaised);
 
     TFile.AppendAllText(LOut, IfThen(FSelfTestFailed, 'FAILED', 'ALL PASSED')
       + sLineBreak);

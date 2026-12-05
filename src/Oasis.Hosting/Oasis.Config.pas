@@ -68,7 +68,7 @@ type
 implementation
 
 uses
-  System.IOUtils, System.Json;
+  System.IOUtils, System.Json, System.Generics.Defaults;
 
 type
   TConfigImpl = class(TInterfacedObject, IOasisConfig)
@@ -93,8 +93,9 @@ type
 constructor TConfigImpl.Create;
 begin
   inherited Create;
-  FDisabled := TDictionary<string, Boolean>.Create;
-  FValues := TObjectDictionary<string, TDictionary<string, string>>.Create([doOwnsValues]);
+  FDisabled := TDictionary<string, Boolean>.Create(TIStringComparer.Ordinal);
+  FValues := TObjectDictionary<string, TDictionary<string, string>>.Create(
+    [doOwnsValues], TIStringComparer.Ordinal);
 end;
 
 destructor TConfigImpl.Destroy;
@@ -170,7 +171,7 @@ var
   LText: string;
 begin
   LText := Value(APluginName, AKey, '');
-  if not TryStrToFloat(LText, Result) then
+  if not TryStrToFloat(LText, Result, TFormatSettings.Invariant) then
     Result := ADefault;
 end;
 
@@ -186,33 +187,60 @@ end;
 procedure TJsonConfigPlugin.Apply(const Ctx: IContext);
 var
   LRoot, LEnvSection: TJSONObject;
+  LEnvMapVal, LEnvVal: TJSONValue;
   LImpl: TConfigImpl;
+  LConfig: IOasisConfig;
 
   { Merge one layer of the "plugins" section - per-plugin "disabled" flag and
     "config" key/values - into LImpl. }
   procedure LoadSection(ASection: TJSONObject);
   var
-    LPlugins, LConfigObj: TJSONObject;
+    LPluginsVal, LDisabledVal, LConfigVal: TJSONValue;
+    LPlugins, LConfigObj, LCfgSub: TJSONObject;
     LPair, LCfgPair: TJSONPair;
     I, J: Integer;
+    LValText: string;
   begin
-    LPlugins := ASection.GetValue('plugins') as TJSONObject;
+    LPluginsVal := ASection.FindValue('plugins');
+    if LPluginsVal = nil then
+      Exit;
+    if not (LPluginsVal is TJSONObject) then
+      raise EOasisConfigError.Create('Config "plugins" section must be a JSON object');
+    LPlugins := TJSONObject(LPluginsVal);
     for I := 0 to LPlugins.Count - 1 do
     begin
       LPair := LPlugins.Pairs[I];
       if not (LPair.JsonValue is TJSONObject) then
         Continue;
       LConfigObj := LPair.JsonValue as TJSONObject;
-      if LConfigObj.FindValue('disabled') <> nil then
-        LImpl.SetDisabled(LPair.JsonString.Value, LConfigObj.GetValue<Boolean>('disabled'));
-      LConfigObj := LConfigObj.FindValue('config') as TJSONObject;
-      if LConfigObj <> nil then
-        for J := 0 to LConfigObj.Count - 1 do
+      LDisabledVal := LConfigObj.FindValue('disabled');
+      if LDisabledVal <> nil then
+      begin
+        if LDisabledVal is TJSONBool then
+          LImpl.SetDisabled(LPair.JsonString.Value, TJSONBool(LDisabledVal).AsBoolean)
+        else
+          raise EOasisConfigError.CreateFmt(
+            'Config "disabled" for plugin "%s" must be a boolean',
+            [LPair.JsonString.Value]);
+      end;
+      LConfigVal := LConfigObj.FindValue('config');
+      if LConfigVal <> nil then
+      begin
+        if not (LConfigVal is TJSONObject) then
+          raise EOasisConfigError.CreateFmt(
+            'Config "config" for plugin "%s" must be a JSON object',
+            [LPair.JsonString.Value]);
+        LCfgSub := TJSONObject(LConfigVal);
+        for J := 0 to LCfgSub.Count - 1 do
         begin
-          LCfgPair := LConfigObj.Pairs[J];
-          LImpl.SetValue(LPair.JsonString.Value, LCfgPair.JsonString.Value,
-            LCfgPair.JsonValue.Value);
+          LCfgPair := LCfgSub.Pairs[J];
+          if (LCfgPair.JsonValue is TJSONObject) or (LCfgPair.JsonValue is TJSONArray) then
+            LValText := LCfgPair.JsonValue.ToJSON
+          else
+            LValText := LCfgPair.JsonValue.Value;
+          LImpl.SetValue(LPair.JsonString.Value, LCfgPair.JsonString.Value, LValText);
         end;
+      end;
     end;
   end;
 
@@ -231,30 +259,30 @@ begin
       raise EOasisConfigError.CreateFmt('Config file is not a JSON object: %s', [FPath]);
 
     LImpl := TConfigImpl.Create;
+    LConfig := LImpl;   { refcounted: auto-freed if any exception raises before Register }
     try
       LoadSection(LRoot);   { base layer }
       if FEnv <> '' then
       begin
         LEnvSection := nil;
-        if LRoot.FindValue('env') is TJSONObject then
-          LEnvSection := (LRoot.FindValue('env') as TJSONObject).FindValue(FEnv) as TJSONObject;
+        LEnvMapVal := LRoot.FindValue('env');
+        if LEnvMapVal is TJSONObject then
+        begin
+          LEnvVal := TJSONObject(LEnvMapVal).FindValue(FEnv);
+          if LEnvVal is TJSONObject then
+            LEnvSection := TJSONObject(LEnvVal);
+        end;
         if LEnvSection <> nil then
           LoadSection(LEnvSection)   { env layer ON TOP (overrides) }
         else
           raise EOasisConfigError.CreateFmt('Config env layer not found: %s (%s)', [FPath, FEnv]);
       end;
-      Ctx.Services.Register(IOasisConfig, LImpl);  { registry/fiber own it now }
+      Ctx.Services.Register(IOasisConfig, LConfig);  { registry/fiber own it now }
     except
       on E: EOasisConfigError do
-      begin
-        LImpl.Free;   { refcount 0 here - nothing has captured it yet }
         raise;
-      end;
-      else
-      begin
-        LImpl.Free;
-        raise EOasisConfigError.CreateFmt('Config file structure invalid: %s', [FPath]);
-      end;
+      on E: Exception do
+        raise EOasisConfigError.CreateFmt('Config file structure invalid: %s (%s)', [FPath, E.Message]);
     end;
   finally
     LRoot.Free;

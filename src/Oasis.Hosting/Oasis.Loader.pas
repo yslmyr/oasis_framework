@@ -20,27 +20,56 @@ type
     procedure Unload(const AFactory: TPluginFactory);
   end;
 
-  { In-process loader: plugin classes registered at startup. }
+  { In-process loader: plugin classes or factories registered at startup. }
   TInProcPluginLoader = class(TInterfacedObject, IPluginLoader)
   strict private
-    FMap: TDictionary<string, TInterfacedClass>;
+    FMap: TDictionary<string, TPluginFactory>;
   public
     constructor Create;
     destructor Destroy; override;
     function  Kind: string;
-    procedure Register(const AName: string; AClass: TInterfacedClass);
+    procedure Register(const AName: string; AClass: TInterfacedClass); overload;
+    procedure Register(const AName: string; AFactory: TPluginFactory); overload;
     function  Load(const ASource: string): TPluginFactory;
     procedure Unload(const AFactory: TPluginFactory);
   end;
 
 implementation
 
+uses
+  System.Rtti, System.TypInfo, System.Generics.Defaults;
+
+function FindZeroArgCtor(const AType: TRttiType): TRttiMethod;
+var
+  LM: TRttiMethod;
+  LHasCustomParamCtor: Boolean;
+begin
+  Result := nil;
+  if AType = nil then
+    Exit;
+  LHasCustomParamCtor := False;
+  for LM in AType.GetMethods('Create') do
+    if LM.IsConstructor then
+    begin
+      if Length(LM.GetParameters) = 0 then
+      begin
+        if Result = nil then
+          Result := LM;
+      end
+      else if (LM.Parent <> nil) and (LM.Parent.Handle <> TypeInfo(TObject)) then
+        LHasCustomParamCtor := True;
+    end;
+  if (Result <> nil) and (Result.Parent <> nil) and
+     (Result.Parent.Handle = TypeInfo(TObject)) and LHasCustomParamCtor then
+    Result := nil;
+end;
+
 { TInProcPluginLoader }
 
 constructor TInProcPluginLoader.Create;
 begin
   inherited Create;
-  FMap := TDictionary<string, TInterfacedClass>.Create;
+  FMap := TDictionary<string, TPluginFactory>.Create(TIStringComparer.Ordinal);
 end;
 
 destructor TInProcPluginLoader.Destroy;
@@ -55,20 +84,62 @@ begin
 end;
 
 procedure TInProcPluginLoader.Register(const AName: string; AClass: TInterfacedClass);
+var
+  LCtx: TRttiContext;
+  LClass: TInterfacedClass;
 begin
-  FMap.AddOrSetValue(AName, AClass);
+  if AClass = nil then
+    raise EOasisLoaderError.Create('Plugin class cannot be nil');
+  if AClass.GetInterfaceEntry(IPlugin) = nil then
+    raise EOasisLoaderError.CreateFmt('Class %s does not implement IPlugin',
+      [AClass.ClassName]);
+  LCtx := TRttiContext.Create;
+  try
+    if FindZeroArgCtor(LCtx.GetType(AClass)) = nil then
+      raise EOasisLoaderError.CreateFmt(
+        'Plugin class %s has no parameterless constructor; register a TPluginFactory instead',
+        [AClass.ClassName]);
+  finally
+    LCtx.Free;
+  end;
+  LClass := AClass;
+  FMap.AddOrSetValue(AName,
+    function: IPlugin
+    var
+      LRunCtx: TRttiContext;
+      LCtor: TRttiMethod;
+      LObj: TObject;
+    begin
+      LRunCtx := TRttiContext.Create;
+      try
+        LCtor := FindZeroArgCtor(LRunCtx.GetType(LClass));
+        if LCtor = nil then
+          raise EOasisLoaderError.CreateFmt(
+            'Plugin class %s has no parameterless constructor', [LClass.ClassName]);
+        LObj := LCtor.Invoke(TClass(LClass), []).AsObject;
+      finally
+        LRunCtx.Free;
+      end;
+      if not Supports(LObj, IPlugin, Result) then
+      begin
+        LObj.Free;
+        raise EOasisLoaderError.CreateFmt('Class %s does not implement IPlugin',
+          [LClass.ClassName]);
+      end;
+    end);
+end;
+
+procedure TInProcPluginLoader.Register(const AName: string; AFactory: TPluginFactory);
+begin
+  if not Assigned(AFactory) then
+    raise EOasisLoaderError.Create('Plugin factory cannot be nil');
+  FMap.AddOrSetValue(AName, AFactory);
 end;
 
 function TInProcPluginLoader.Load(const ASource: string): TPluginFactory;
-var
-  LClass: TInterfacedClass;
 begin
-  if not FMap.TryGetValue(ASource, LClass) then
+  if not FMap.TryGetValue(ASource, Result) then
     raise EOasisLoaderError.CreateFmt('Unknown in-proc plugin: %s', [ASource]);
-  Result := function: IPlugin
-           begin
-             Result := LClass.Create as IPlugin;
-           end;
 end;
 
 procedure TInProcPluginLoader.Unload(const AFactory: TPluginFactory);

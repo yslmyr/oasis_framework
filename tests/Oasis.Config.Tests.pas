@@ -4,7 +4,7 @@ interface
 
 uses
   DUnitX.TestFramework, System.SysUtils, System.IOUtils,
-  Oasis.Context, Oasis.Plugin, Oasis.Loader, Oasis.Host, Oasis.Config;
+  Oasis.Types, Oasis.Context, Oasis.Plugin, Oasis.Loader, Oasis.Host, Oasis.Config;
 
 type
   TNamedPlugin = class(TOasisPlugin)
@@ -30,6 +30,15 @@ type
 
     [Test]
     procedure Typed_Readers_Int_Bool_Float_With_Fallbacks;
+
+    [Test]
+    procedure Float_Parses_Json_Dot_Regardless_Of_Locale;
+
+    [Test]
+    procedure Plugin_Names_Are_Case_Insensitive_And_Nested_Json_Preserved;
+
+    [Test]
+    procedure Invalid_Config_Types_Fail_The_Plugin;
   end;
 
 implementation
@@ -198,6 +207,107 @@ begin
     Ctx.Dispose;
   finally
     TFile.Delete(LPath);
+  end;
+end;
+
+procedure TConfigTests.Float_Parses_Json_Dot_Regardless_Of_Locale;
+var
+  Ctx: IContext;
+  LPath: string;
+  LCfg: IOasisConfig;
+  LOldSep: Char;
+begin
+  LPath := TPath.Combine(TPath.GetTempPath, 'oasis_cfg_locale.json');
+  TFile.WriteAllText(LPath, '{"plugins":{"app":{"config":{"x":1.5}}}}');
+  try
+    Ctx := TContext.Create('root');
+    Ctx.Plugin(TJsonConfigPlugin.Create(LPath));
+    LCfg := Ctx.Services.Get(IOasisConfig) as IOasisConfig;
+    LOldSep := FormatSettings.DecimalSeparator;
+    FormatSettings.DecimalSeparator := ',';
+    try
+      Assert.AreEqual(Double(1.5), LCfg.Float('app', 'x', -1));
+    finally
+      FormatSettings.DecimalSeparator := LOldSep;
+    end;
+    Ctx.Dispose;
+  finally
+    TFile.Delete(LPath);
+  end;
+end;
+
+procedure TConfigTests.Plugin_Names_Are_Case_Insensitive_And_Nested_Json_Preserved;
+var
+  Host: THost;
+  LPath: string;
+  LCfg: IOasisConfig;
+begin
+  LPath := TPath.Combine(TPath.GetTempPath, 'oasis_cfg_case_nested.json');
+  TFile.WriteAllText(LPath,
+    '{"plugins":{"Greeter":{"disabled":true,"config":{"nested":{"a":1},"arr":[1,2]}}}}');
+  try
+    Host := THost.Create;
+    try
+      Host.Mount(TJsonConfigPlugin.Create(LPath));
+      Host.Start;
+      LCfg := Host.Root.Services.Get(IOasisConfig) as IOasisConfig;
+      Assert.IsTrue(LCfg.Disabled('greeter'));
+      Assert.IsTrue(LCfg.Disabled('GREETER'));
+      Assert.AreEqual('{"a":1}', LCfg.Value('greeter', 'nested', ''));
+      Assert.AreEqual('[1,2]', LCfg.Value('GREETER', 'arr', ''));
+      Assert.IsFalse(Host.TryMount(TNamedPlugin.Create('greeter')));
+    finally
+      Host.Free;
+    end;
+  finally
+    TFile.Delete(LPath);
+  end;
+end;
+
+procedure TConfigTests.Invalid_Config_Types_Fail_The_Plugin;
+const
+  CInvalidCases: array[0..2] of string = (
+    '{"plugins":[1,2]}',
+    '{"plugins":{"a":{"disabled":"yes"}}}',
+    '{"plugins":{"a":{"config":"bad"}}}'
+  );
+var
+  LPath: string;
+  I: Integer;
+  Host: THost;
+  Ctx: IContext;
+  LFailCount: Integer;
+begin
+  LPath := TPath.Combine(TPath.GetTempPath, 'oasis_cfg_invalid.json');
+  try
+    for I := 0 to High(CInvalidCases) do
+    begin
+      TFile.WriteAllText(LPath, CInvalidCases[I]);
+      LFailCount := 0;
+      Host := THost.Create;
+      try
+        Host.Root.Events.On(EV_HOST_PLUGIN_FAILED,
+          procedure(const A: array of const) begin Inc(LFailCount); end);
+        Host.Mount(TJsonConfigPlugin.Create(LPath));
+        Assert.AreEqual(1, LFailCount);
+        Assert.AreEqual(fsFailed, Host.PluginState('json-config'));
+        Assert.AreEqual(1, Length(Host.FailedPlugins));
+        Assert.IsFalse(Host.Root.Services.Has(IOasisConfig));
+      finally
+        Host.Free;
+      end;
+    end;
+
+    { Empty root object (no "plugins" section) is valid and registers empty config }
+    TFile.WriteAllText(LPath, '{}');
+    Ctx := TContext.Create('root');
+    Ctx.Plugin(TJsonConfigPlugin.Create(LPath));
+    Assert.AreEqual(fsActive, Ctx.PluginState('json-config'));
+    Assert.IsTrue(Ctx.Services.Has(IOasisConfig));
+    Ctx.Dispose;
+  finally
+    if TFile.Exists(LPath) then
+      TFile.Delete(LPath);
   end;
 end;
 
