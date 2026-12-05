@@ -7,9 +7,9 @@ rem  Edit the paths below if your Delphi or OmniThreadLibrary lives elsewhere.
 rem ============================================================================
 setlocal
 
-set "DCC=C:\Program Files (x86)\Embarcadero\Studio\37.0\bin\dcc32.EXE"
-set "DUX=C:\Program Files (x86)\Embarcadero\Studio\37.0\source\DunitX"
-set "OTL=D:\code\awesome-pascal\OmniThreadLibrary"
+if not defined DCC set "DCC=C:\Program Files (x86)\Embarcadero\Studio\37.0\bin\dcc32.EXE"
+if not defined DUX set "DUX=C:\Program Files (x86)\Embarcadero\Studio\37.0\source\DunitX"
+if not defined OTL set "OTL=D:\code\awesome-pascal\OmniThreadLibrary"
 set "ROOT=%~dp0"
 set "NS=-NSWinapi;System;System.Win;Vcl;System.Classes"
 
@@ -63,7 +63,7 @@ pushd "%ROOT%demos\UiMarshalDemo" && "%DCC%" -B UiMarshalDemo.dpr || goto :fail
 popd
 
 echo [5/6] Building BPL sample plugin (requires Oasis.Core + Oasis.Bpl)...
-pushd "%ROOT%samples\BplPlugin" && "%DCC%" -B %NS% -U"%CORE%" -U"%HOSTING%" -U"%BPLP%" -U. SamplePlugin.dpk || goto :fail
+pushd "%ROOT%samples\BplPlugin" && "%DCC%" -B %NS% -U"%CORE%" -U"%HOSTING%" -U"%BPLP%" -U"%BIN%" -U. SamplePlugin.dpk || goto :fail
 popd
 
 echo [6/6] Building BPL host demo (uses rtl.bpl - run it with the Oasis .bpl dirs on PATH)...
@@ -101,7 +101,7 @@ if errorlevel 1 goto :fail
 type bplsuite_selftest.txt
 popd
 
-set "MORMOT=D:\code\awesome-pascal\mormot2"
+if not defined MORMOT set "MORMOT=D:\code\awesome-pascal\mormot2"
 
 echo [+] Building + running mORMot bridge tests + demo (SKIP when mormot2 absent)...
 if not exist "%MORMOT%\src\core\mormot.core.interfaces.pas" (

@@ -12,6 +12,9 @@
 *.map
 *.tds
 *.rsm
+*.res
+*.vrc
+*.stat
 *.lib
 *.a
 *.o

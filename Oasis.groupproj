@@ -1,0 +1,84 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+    <PropertyGroup>
+        <ProjectGuid>{8E4A2B1C-3D5E-4F6A-9B0C-1D2E3F4A5B00}</ProjectGuid>
+    </PropertyGroup>
+    <ItemGroup>
+        <Projects Include="src\Oasis.Core\Oasis.Core.dproj">
+            <Dependencies/>
+        </Projects>
+        <Projects Include="src\Oasis.Hosting\Oasis.Hosting.dproj">
+            <Dependencies>src\Oasis.Core\Oasis.Core.dproj</Dependencies>
+        </Projects>
+        <Projects Include="src\Oasis.Bpl\Oasis.Bpl.dproj">
+            <Dependencies>src\Oasis.Core\Oasis.Core.dproj;src\Oasis.Hosting\Oasis.Hosting.dproj</Dependencies>
+        </Projects>
+        <Projects Include="src\Oasis.UI\Oasis.UI.dproj">
+            <Dependencies>src\Oasis.Core\Oasis.Core.dproj</Dependencies>
+        </Projects>
+        <Projects Include="tests\Oasis.Tests.dproj">
+            <Dependencies/>
+        </Projects>
+    </ItemGroup>
+    <ProjectExtensions>
+        <Borland.Personality>Default.Personality.12</Borland.Personality>
+        <Borland.ProjectType/>
+        <BorlandProject>
+            <Default.Personality/>
+        </BorlandProject>
+    </ProjectExtensions>
+    <Target Name="Oasis_Core">
+        <MSBuild Projects="src\Oasis.Core\Oasis.Core.dproj"/>
+    </Target>
+    <Target Name="Oasis_Core:Clean">
+        <MSBuild Projects="src\Oasis.Core\Oasis.Core.dproj" Targets="Clean"/>
+    </Target>
+    <Target Name="Oasis_Core:Make">
+        <MSBuild Projects="src\Oasis.Core\Oasis.Core.dproj" Targets="Make"/>
+    </Target>
+    <Target Name="Oasis_Hosting" DependsOnTargets="Oasis_Core">
+        <MSBuild Projects="src\Oasis.Hosting\Oasis.Hosting.dproj"/>
+    </Target>
+    <Target Name="Oasis_Hosting:Clean">
+        <MSBuild Projects="src\Oasis.Hosting\Oasis.Hosting.dproj" Targets="Clean"/>
+    </Target>
+    <Target Name="Oasis_Hosting:Make" DependsOnTargets="Oasis_Core:Make">
+        <MSBuild Projects="src\Oasis.Hosting\Oasis.Hosting.dproj" Targets="Make"/>
+    </Target>
+    <Target Name="Oasis_Bpl" DependsOnTargets="Oasis_Core;Oasis_Hosting">
+        <MSBuild Projects="src\Oasis.Bpl\Oasis.Bpl.dproj"/>
+    </Target>
+    <Target Name="Oasis_Bpl:Clean">
+        <MSBuild Projects="src\Oasis.Bpl\Oasis.Bpl.dproj" Targets="Clean"/>
+    </Target>
+    <Target Name="Oasis_Bpl:Make" DependsOnTargets="Oasis_Core:Make;Oasis_Hosting:Make">
+        <MSBuild Projects="src\Oasis.Bpl\Oasis.Bpl.dproj" Targets="Make"/>
+    </Target>
+    <Target Name="Oasis_UI" DependsOnTargets="Oasis_Core">
+        <MSBuild Projects="src\Oasis.UI\Oasis.UI.dproj"/>
+    </Target>
+    <Target Name="Oasis_UI:Clean">
+        <MSBuild Projects="src\Oasis.UI\Oasis.UI.dproj" Targets="Clean"/>
+    </Target>
+    <Target Name="Oasis_UI:Make" DependsOnTargets="Oasis_Core:Make">
+        <MSBuild Projects="src\Oasis.UI\Oasis.UI.dproj" Targets="Make"/>
+    </Target>
+    <Target Name="Oasis_Tests">
+        <MSBuild Projects="tests\Oasis.Tests.dproj"/>
+    </Target>
+    <Target Name="Oasis_Tests:Clean">
+        <MSBuild Projects="tests\Oasis.Tests.dproj" Targets="Clean"/>
+    </Target>
+    <Target Name="Oasis_Tests:Make">
+        <MSBuild Projects="tests\Oasis.Tests.dproj" Targets="Make"/>
+    </Target>
+    <Target Name="Build">
+        <CallTarget Targets="Oasis_Core;Oasis_Hosting;Oasis_Bpl;Oasis_UI;Oasis_Tests"/>
+    </Target>
+    <Target Name="Clean">
+        <CallTarget Targets="Oasis_Core:Clean;Oasis_Hosting:Clean;Oasis_Bpl:Clean;Oasis_UI:Clean;Oasis_Tests:Clean"/>
+    </Target>
+    <Target Name="Make">
+        <CallTarget Targets="Oasis_Core:Make;Oasis_Hosting:Make;Oasis_Bpl:Make;Oasis_UI:Make;Oasis_Tests:Make"/>
+    </Target>
+    <Import Project="$(BDS)\Bin\CodeGear.Group.Targets" Condition="Exists('$(BDS)\Bin\CodeGear.Group.Targets')"/>
+</Project>

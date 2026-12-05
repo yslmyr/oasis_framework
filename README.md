@@ -76,7 +76,7 @@ Oasis brings Cordis's core design ideas to Delphi:
 | Roadmap 3 | `Oasis.UI` — `IUIInvoker` (`Queue`/`Sync`) main-thread marshaling bridge (RTL-only, VCL/FMX-agnostic) | **Done** — tests |
 | Roadmap 4b | Config env layers (base + override) + typed readers (`Int`/`Bool`/`Float`) | **Done** — tests |
 | Parity | `bail` dispatch (first truthy wins); strongly-typed `On<TPayload>`; `Fiber.State` machine (`PluginState`) | **Done** — 44/44 tests |
-| IoC/DI | `[Inject]` field injection; factory lifetimes; mORMot2 bridge (`Oasis.Mormot`, optional) | **Done** — 79/79 tests (+9/9 mormot runner when mormot2 present) |
+| IoC/DI | `[Inject]` field injection (`IPluginActivator`); factory lifetimes; mORMot2 bridge (`Oasis.Mormot`, optional) | **Done** — 118/118 tests (+8/8 OTL, +9/9 mormot runner when mormot2 present) |
 | Future | — | — |
 
 ## Requirements
@@ -100,6 +100,7 @@ src/
   Oasis.UI/        (roadmap 3) IUIInvoker + TUIInvokerPlugin — main-thread
                    marshaling (Queue/Sync), RTL-only + Oasis.UI.dpk
 build.cmd          one-click build & test script (packages -> bin\)
+Oasis.groupproj    RAD Studio IDE project group + per-package/test .dproj files
 samples/BplPlugin/ (phase 3) a sample BPL plugin (.dpk/.pas) + shared contract
 tests/             DUnitX unit tests (Oasis.Tests.dpr — Core/Hosting, OTL-free)
 tests/otl/         OTL test runner (Oasis.Otl.Tests.dpr — needs OmniThreadLibrary)
@@ -132,7 +133,7 @@ demos/BplSuiteDemo/ **Tangram-style BPL suite** - host EXE + three feature BPL
                    instances, settings-change events, cascade unload of the
                    service module and in-process remount. Multi-BPL factory
                    protocol: unique factory class names + Mount('bpl:...;
-                   factory=T...Factory'). `SuiteHost.exe /selftest` = 11-check
+                   factory=T...Factory'). `SuiteHost.exe /selftest` = 12-check
                    headless report
 samples/VclBplPlugin/ VCL BPL plugin adding a tab to the running host app
 docs/superpowers/  design spec + implementation plan
@@ -143,7 +144,7 @@ docs/superpowers/  design spec + implementation plan
 **One click** (builds runtime packages + runs both test suites + builds all demos):
 
 ```bash
-build.cmd        # expect: ALL GREEN (79/79 + 6/6 + 32/32; BPL suite 11/11;
+build.cmd        # expect: ALL GREEN (118/118 + 8/8 + 32/32; BPL suite 12/12;
                  #  mormot runner 9/9 + bridge demo when mormot2 present, else SKIP)
 ```
 
@@ -152,7 +153,7 @@ The Delphi 13 toolchain is used directly (`dcc32`). From the respective folder:
 ```bash
 # tests (DUnitX console runner) — from tests/
 dcc32 -B -U"<BDS>\source\DunitX" Oasis.Tests.dpr
-Oasis.Tests.exe            # expect: Tests Passed: 75, Failed: 0, Errored: 0
+Oasis.Tests.exe            # expect: Tests Passed: 118, Failed: 0, Errored: 0
 
 # demo — from demos/ConsoleDemo/
 dcc32 -B ConsoleDemo.dpr
@@ -166,7 +167,7 @@ ConsoleDemo.exe            # expect: "OasisDemo is running." / Pending: 0 / Fail
 # OTL tests — from tests/otl/  (OTL at D:\code\awesome-pascal\OmniThreadLibrary)
 dcc32 -B -NSWinapi;System;System.Win;Vcl \
   -U"<DUnitX>" -U"<OTL>" -U"<OTL>\src" Oasis.Otl.Tests.dpr
-Oasis.Otl.Tests.exe        # expect: Tests Passed: 6
+Oasis.Otl.Tests.exe        # expect: Tests Passed: 8
 
 # async demo — from demos/OtlDemo/
 dcc32 -B -NSWinapi;System;System.Win;Vcl -U"<OTL>" -U"<OTL>\src" OasisOtlDemo.dpr
@@ -186,7 +187,7 @@ dcc32 -B -NSWinapi;System;System.Win;Vcl;System.Classes \
 # sample BPL — from samples/BplPlugin/ (requires Oasis.Core + Oasis.Bpl)
 dcc32 -B -NSWinapi;System;System.Win;Vcl;System.Classes \
   -U"<repo>/src/Oasis.Core" -U"<repo>/src/Oasis.Bpl" \
-  -U"<repo>/src/Oasis.Hosting" -U. SamplePlugin.dpk
+  -U"<repo>/src/Oasis.Hosting" -U"<repo>/bin" -U. SamplePlugin.dpk
 # -> SamplePlugin.bpl
 
 # host — from demos/BplDemo/  (note -LUrtl)
@@ -265,13 +266,26 @@ end;
 interface GUID changed — **BPL plugins compiled against older Oasis.Core
 must be recompiled** (run `build.cmd`, it rebuilds everything).
 
-## Lifetime note
+## Lifetime & thread-model note
 
 Interface reference cycles exist between an event bus and its owning effect
 scope (and between a context and its fibers). They are broken by calling
 `Dispose` — `THost.Shutdown` / `TContext.Dispose` / `IEffectScope.Dispose` all
 do this. Always dispose contexts/hosts; do not rely solely on interface
 refcounting to reclaim them.
+
+**Thread model:** runtime service lookups/registrations (`IServiceRegistry`),
+event dispatch/subscriptions (`IEventBus`/`IAsyncEventBus`), and effect scopes
+(`IEffectScope`) are thread-safe, whereas `TContext` and `THost` lifecycle
+mutations (`Plugin`, `Fork`, `Reload`, `Unload`, `Reconcile`, `Dispose`,
+`Mount`, `Start`, `Shutdown`) are bound to the thread that created them and
+raise `EOasisError` if invoked cross-thread. Off-thread `Services.Register` and
+`Services.Unregister` never fail pending plugins; once a main-thread `THost` is
+started, off-thread additions/removals automatically queue `THost.Reconcile`
+via `TThread.Queue` (requiring `CheckSynchronize` / app message loop, or an
+explicit `Host.Reconcile` call). `TContext` class-plugin activation is decoupled
+from `[Inject]` field injection via `IPluginActivator` (`TContext.SetPluginActivator`,
+populated automatically when `Oasis.Inject` is linked).
 
 ## Documentation
 

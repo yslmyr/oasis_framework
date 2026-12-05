@@ -45,9 +45,8 @@ begin
     LResults := LRunner.Execute;
     if not LResults.AllPassed then
       ExitCode := 1;
-    {$IFDEF DEBUG}
-    ReadLn;
-    {$ENDIF}
+    if TDUnitX.Options.ExitBehavior = TDUnitXExitBehavior.Pause then
+      ReadLn;
   except
     on E: Exception do
     begin
