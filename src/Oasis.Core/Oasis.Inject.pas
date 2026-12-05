@@ -8,9 +8,10 @@
   NOT viable (EInvalidCast, spec A.1); raw interface-pointer copies without
   Supports corrupt method calls (spec A.2). Do not "improve" this.
 
-  This unit must NOT use Oasis.Context (cycle-free core): Populate takes the
-  plugin as TObject. GetFields covers inherited fields (verified, A.10). }
-
+  Oasis.Context's interface stays decoupled from concrete DI strategies; this
+  unit's implementation registers a default IPluginActivator hook into TContext
+  at initialization so [Inject] field injection works automatically whenever
+  Oasis.Inject is linked. GetFields covers inherited fields (verified, A.10). }
 interface
 
 uses
@@ -33,20 +34,32 @@ type
   end;
 
   { Scans [Inject] fields once per class (cached), fills them from the
-    registry, and clears them on teardown. }
+    registry, and clears them on teardown. Cache entries are invalidated on
+    runtime BPL unload via AddModuleUnloadProc. }
   TOasisInjector = class
   public
     class procedure Populate(APlugin: TObject;
       const ARegistry: IServiceRegistry); static;
     class procedure Clear(APlugin: TObject); static;
     class function  FieldGuids(APluginClass: TClass): TArray<TGUID>; static;
+    class procedure InvalidateModule(AModule: NativeInt); static;
+    class procedure InvalidateClass(AClass: TClass); static;
+    class function  IsCached(AClass: TClass): Boolean; static;
+    class function  CacheCount: Integer; static;
   end;
 
 implementation
 
+uses
+  Oasis.Context;
+
 type
   PIInterface = ^IInterface;
 
+  TOasisInjectActivator = class(TInterfacedObject, IPluginActivator)
+  public
+    procedure Activate(APluginObj: TObject; const Ctx: IContext);
+  end;
   { Cached per-class scan result: offset + GUID only (never TRttiField
     objects - their lifetime is bound to a TRttiContext). }
   TInjectFieldInfo = record
@@ -55,23 +68,45 @@ type
     Guid: TGUID;
   end;
 
+  TInjectCacheEntry = record
+    ModuleHandle: NativeInt;
+    Fields: TArray<TInjectFieldInfo>;
+  end;
+
   TInjectClassCache = class
   public
     class var FLock: TOasisSpinLock;
-    class var FMap: TDictionary<TClass, TArray<TInjectFieldInfo>>;
+    class var FMap: TDictionary<TClass, TInjectCacheEntry>;
     class constructor Create;
     class destructor Destroy;
     class function FieldsFor(APluginClass: TClass): TArray<TInjectFieldInfo>; static;
+    class procedure InvalidateModule(AModule: NativeInt); static;
+    class procedure InvalidateClass(AClass: TClass); static;
+    class function  IsCached(AClass: TClass): Boolean; static;
+    class function  CacheCount: Integer; static;
   end;
+
+procedure InjectModuleUnloadProc(HInstance: NativeInt);
+begin
+  TInjectClassCache.InvalidateModule(HInstance);
+end;
 
 class constructor TInjectClassCache.Create;
 begin
-  FMap := TDictionary<TClass, TArray<TInjectFieldInfo>>.Create;
+  FMap := TDictionary<TClass, TInjectCacheEntry>.Create;
+  AddModuleUnloadProc(InjectModuleUnloadProc);
 end;
 
 class destructor TInjectClassCache.Destroy;
 begin
-  FMap.Free;
+  RemoveModuleUnloadProc(InjectModuleUnloadProc);
+  FLock.Enter;
+  try
+    FMap.Free;
+    FMap := nil;
+  finally
+    FLock.Leave;
+  end;
 end;
 
 class function TInjectClassCache.FieldsFor(APluginClass: TClass): TArray<TInjectFieldInfo>;
@@ -83,12 +118,12 @@ var
   Guid: TGUID;
   HasAttr: Boolean;
   Count: Integer;
-  Cached: TArray<TInjectFieldInfo>;
+  Cached, NewEntry: TInjectCacheEntry;
 begin
   FLock.Enter;
   try
-    if FMap.TryGetValue(APluginClass, Cached) then
-      Exit(Cached);
+    if (FMap <> nil) and FMap.TryGetValue(APluginClass, Cached) then
+      Exit(Cached.Fields);
   finally
     FLock.Leave;
   end;
@@ -96,37 +131,112 @@ begin
   Count := 0;
   SetLength(Result, 0);
   Ctx := TRttiContext.Create;
-  Typ := Ctx.GetType(APluginClass);
-  if Typ <> nil then
-    for F in Typ.GetFields do
-    begin
-      HasAttr := False;
-      for A in F.GetAttributes do
-        if A is InjectAttribute then
-          HasAttr := True;
-      if not HasAttr then
-        Continue;
-      if (F.FieldType = nil) or (F.FieldType.TypeKind <> tkInterface) then
-        raise EOasisInjectError.CreateFmt(
-          '[Inject] field %s.%s is not an interface type',
-          [APluginClass.ClassName, F.Name]);
-      Guid := GetTypeData(F.FieldType.Handle).Guid;
-      if Guid = TGUID.Empty then
-        raise EOasisInjectError.CreateFmt(
-          '[Inject] field %s.%s has an interface type without a GUID',
-          [APluginClass.ClassName, F.Name]);
-      SetLength(Result, Count + 1);
-      Result[Count].Name := F.Name;
-      Result[Count].Offset := F.Offset;
-      Result[Count].Guid := Guid;
-      Inc(Count);
-    end;
+  try
+    Typ := Ctx.GetType(APluginClass);
+    if Typ <> nil then
+      for F in Typ.GetFields do
+      begin
+        HasAttr := False;
+        for A in F.GetAttributes do
+          if A is InjectAttribute then
+            HasAttr := True;
+        if not HasAttr then
+          Continue;
+        if (F.FieldType = nil) or (F.FieldType.TypeKind <> tkInterface) then
+          raise EOasisInjectError.CreateFmt(
+            '[Inject] field %s.%s is not an interface type',
+            [APluginClass.ClassName, F.Name]);
+        Guid := GetTypeData(F.FieldType.Handle).Guid;
+        if Guid = TGUID.Empty then
+          raise EOasisInjectError.CreateFmt(
+            '[Inject] field %s.%s has an interface type without a GUID',
+            [APluginClass.ClassName, F.Name]);
+        SetLength(Result, Count + 1);
+        Result[Count].Name := F.Name;
+        Result[Count].Offset := F.Offset;
+        Result[Count].Guid := Guid;
+        Inc(Count);
+      end;
+  finally
+    Ctx.Free;
+  end;
+  NewEntry.ModuleHandle := NativeInt(FindClassHInstance(APluginClass));
+  NewEntry.Fields := Result;
   FLock.Enter;
   try
-    if not FMap.TryGetValue(APluginClass, Cached) then
-      FMap.Add(APluginClass, Result)
+    if FMap <> nil then
+    begin
+      if not FMap.TryGetValue(APluginClass, Cached) then
+        FMap.Add(APluginClass, NewEntry)
+      else
+        Result := Cached.Fields;   { another thread won the race - use its copy }
+    end;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+class procedure TInjectClassCache.InvalidateModule(AModule: NativeInt);
+var
+  LPair: TPair<TClass, TInjectCacheEntry>;
+  LKeys: TArray<TClass>;
+  LCount, I: Integer;
+begin
+  if AModule = 0 then
+    Exit;
+  FLock.Enter;
+  try
+    if FMap = nil then
+      Exit;
+    LCount := 0;
+    SetLength(LKeys, 0);
+    for LPair in FMap do
+      if LPair.Value.ModuleHandle = AModule then
+      begin
+        SetLength(LKeys, LCount + 1);
+        LKeys[LCount] := LPair.Key;
+        Inc(LCount);
+      end;
+    for I := 0 to LCount - 1 do
+      FMap.Remove(LKeys[I]);
+  finally
+    FLock.Leave;
+  end;
+end;
+
+class procedure TInjectClassCache.InvalidateClass(AClass: TClass);
+begin
+  if AClass = nil then
+    Exit;
+  FLock.Enter;
+  try
+    if FMap <> nil then
+      FMap.Remove(AClass);
+  finally
+    FLock.Leave;
+  end;
+end;
+
+class function TInjectClassCache.IsCached(AClass: TClass): Boolean;
+begin
+  if AClass = nil then
+    Exit(False);
+  FLock.Enter;
+  try
+    Result := (FMap <> nil) and FMap.ContainsKey(AClass);
+  finally
+    FLock.Leave;
+  end;
+end;
+
+class function TInjectClassCache.CacheCount: Integer;
+begin
+  FLock.Enter;
+  try
+    if FMap <> nil then
+      Result := FMap.Count
     else
-      Result := Cached;   { another thread won the race - use its copy }
+      Result := 0;
   finally
     FLock.Leave;
   end;
@@ -183,6 +293,26 @@ begin
     Result[I] := Fields[I].Guid;
 end;
 
+class procedure TOasisInjector.InvalidateModule(AModule: NativeInt);
+begin
+  TInjectClassCache.InvalidateModule(AModule);
+end;
+
+class procedure TOasisInjector.InvalidateClass(AClass: TClass);
+begin
+  TInjectClassCache.InvalidateClass(AClass);
+end;
+
+class function TOasisInjector.IsCached(AClass: TClass): Boolean;
+begin
+  Result := TInjectClassCache.IsCached(AClass);
+end;
+
+class function TOasisInjector.CacheCount: Integer;
+begin
+  Result := TInjectClassCache.CacheCount;
+end;
+
 { TOasisDI }
 
 class function TOasisDI.Need<T>(const ARegistry: IServiceRegistry): T;
@@ -203,5 +333,28 @@ begin
     Exit(False);
   Result := Supports(LInst, LGuid, AService);
 end;
+
+{ TOasisInjectActivator }
+
+procedure TOasisInjectActivator.Activate(APluginObj: TObject; const Ctx: IContext);
+begin
+  { Field-clear BEFORE any user cleanup registration => runs AFTER them
+    (LIFO): user cleanups still see injected fields, the fields are nil'd
+    before the plugin object is released. Order contract: spec 3.3 / A.9. }
+  Ctx.Effects.AddCleanup(procedure begin TOasisInjector.Clear(APluginObj); end);
+  TOasisInjector.Populate(APluginObj, Ctx.Services);
+end;
+
+var
+  GDefaultActivator: IPluginActivator;
+
+initialization
+  GDefaultActivator := TOasisInjectActivator.Create;
+  TContext.SetPluginActivator(GDefaultActivator);
+
+finalization
+  if TContext.PluginActivator = GDefaultActivator then
+    TContext.SetPluginActivator(nil);
+  GDefaultActivator := nil;
 
 end.

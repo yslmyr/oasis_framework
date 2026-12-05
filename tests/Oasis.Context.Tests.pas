@@ -3,7 +3,7 @@
 interface
 
 uses
-  DUnitX.TestFramework, System.SysUtils, System.Generics.Collections,
+  DUnitX.TestFramework, System.SysUtils, System.Classes, System.Generics.Collections,
   Oasis.Types, Oasis.Errors, Oasis.Effects, Oasis.Services, Oasis.Events,
   Oasis.Context;
 
@@ -42,6 +42,33 @@ type
 
     [Test]
     procedure Reload_By_Name_Unknown_Returns_False;
+
+    [Test]
+    procedure Reload_All_Succeeds_When_Failed_Plugin_Present;
+
+    [Test]
+    procedure Reload_All_Rewires_Services_Owner_Scope;
+
+    [Test]
+    procedure Apply_Unloading_Earlier_Plugin_Keeps_Current_State_Active;
+
+    [Test]
+    procedure Reload_By_Name_Preserves_Plugin_Teardown_Order;
+
+    [Test]
+    procedure Cross_Thread_Lifecycle_Call_Raises;
+
+    [Test]
+    procedure Cross_Thread_Final_Release_Of_Undisposed_Context_No_Raise_Or_Leak;
+
+    [Test]
+    procedure Reload_By_Name_Preserves_Order_When_Earlier_Plugin_Unloaded_During_Dispose;
+
+    [Test]
+    procedure Off_Thread_Service_And_Event_Registrations_During_Apply_Do_Not_Attach_To_Plugin_Fiber;
+
+    [Test]
+    procedure Custom_PluginActivator_Intercepts_Class_Plugin_Activation;
   end;
 
 implementation
@@ -64,6 +91,16 @@ type
     function PluginName: string;
     function Inject: TArray<TGUID>;
     procedure Apply(const Ctx: IContext);
+  end;
+
+  TStubActivator = class(TInterfacedObject, IPluginActivator)
+  strict private
+    FTarget: Pointer;
+    FTrace: TList<string>;
+  public
+    constructor Create(ATrace: TList<string>);
+    procedure Activate(APluginObj: TObject; const Ctx: IContext);
+    property Target: Pointer read FTarget;
   end;
 
 { TCounterImpl }
@@ -102,6 +139,21 @@ procedure TRecordingPlugin.Apply(const Ctx: IContext);
 begin
   FTrace.Add(FName + '.apply');
   Ctx.Effects.AddCleanup(procedure begin FTrace.Add(FName + '.unload'); end);
+end;
+
+{ TStubActivator }
+
+constructor TStubActivator.Create(ATrace: TList<string>);
+begin
+  inherited Create;
+  FTrace := ATrace;
+end;
+
+procedure TStubActivator.Activate(APluginObj: TObject; const Ctx: IContext);
+begin
+  FTarget := APluginObj;
+  FTrace.Add('activator.activate');
+  Ctx.Effects.AddCleanup(procedure begin FTrace.Add('activator.cleanup'); end);
 end;
 
 { TContextTests }
@@ -291,6 +343,359 @@ begin
   Ctx := TContext.Create('root');
   Assert.IsFalse(Ctx.Reload('no-such-plugin'));
   Ctx.Dispose;
+end;
+
+procedure TContextTests.Reload_All_Succeeds_When_Failed_Plugin_Present;
+var
+  Ctx: IContext;
+  LShouldFail: Boolean;
+  LGoodRuns, LGoodDisposed: Integer;
+begin
+  LShouldFail := True;
+  LGoodRuns := 0;
+  LGoodDisposed := 0;
+  Ctx := TContext.Create('root');
+  Ctx.Plugin('bad',
+    procedure(C: IContext)
+    begin
+      if LShouldFail then
+        raise Exception.Create('boom');
+    end);
+  Ctx.Plugin('good',
+    procedure(C: IContext)
+    begin
+      Inc(LGoodRuns);
+      C.Effects.AddCleanup(procedure begin Inc(LGoodDisposed); end);
+    end);
+  Assert.AreEqual(fsFailed, Ctx.PluginState('bad'));
+  Assert.AreEqual(fsActive, Ctx.PluginState('good'));
+
+  LShouldFail := False;
+  Ctx.Reload;
+  Assert.AreEqual(fsActive, Ctx.PluginState('bad'));
+  Assert.AreEqual(fsActive, Ctx.PluginState('good'));
+  Assert.AreEqual(2, LGoodRuns);
+  Assert.AreEqual(1, LGoodDisposed);
+  Ctx.Dispose;
+end;
+
+procedure TContextTests.Reload_All_Rewires_Services_Owner_Scope;
+var
+  Ctx: IContext;
+begin
+  Ctx := TContext.Create('root');
+  Ctx.Plugin('p', procedure(C: IContext) begin end);
+  Ctx.Reload;
+  { Context-level service registered after Reload must attach to the new
+    FContextEffects scope and unregister on the subsequent Reload. }
+  Ctx.Services.Register(ICounter, TCounterImpl.Create(9));
+  Assert.IsTrue(Ctx.Services.Has(ICounter));
+  Ctx.Reload;
+  Assert.IsFalse(Ctx.Services.Has(ICounter));
+  Ctx.Dispose;
+end;
+
+procedure TContextTests.Apply_Unloading_Earlier_Plugin_Keeps_Current_State_Active;
+var
+  Ctx: IContext;
+begin
+  Ctx := TContext.Create('root');
+  Ctx.Plugin('a', procedure(C: IContext) begin end);
+  Ctx.Plugin('b',
+    procedure(C: IContext)
+    begin
+      Assert.IsTrue(C.Unload('a'));
+    end);
+  Assert.AreEqual(fsDisposed, Ctx.PluginState('a'));
+  Assert.AreEqual(fsActive, Ctx.PluginState('b'));
+  Ctx.Dispose;
+end;
+
+procedure TContextTests.Reload_By_Name_Preserves_Plugin_Teardown_Order;
+var
+  Ctx: IContext;
+  LTrace: TList<string>;
+begin
+  LTrace := TList<string>.Create;
+  try
+    Ctx := TContext.Create('root');
+    Ctx.Plugin(TRecordingPlugin.Create('a', LTrace));
+    Ctx.Plugin(TRecordingPlugin.Create('b', LTrace));
+    Assert.IsTrue(Ctx.Reload('a'));
+    LTrace.Clear;
+    Ctx.Dispose;
+    Assert.AreEqual(2, LTrace.Count);
+    Assert.AreEqual('b.unload', LTrace[0]);
+    Assert.AreEqual('a.unload', LTrace[1]);
+  finally
+    LTrace.Free;
+  end;
+end;
+
+procedure TContextTests.Cross_Thread_Lifecycle_Call_Raises;
+var
+  Ctx: IContext;
+  LRaised: Boolean;
+  LThread: TThread;
+begin
+  LRaised := False;
+  Ctx := TContext.Create('root');
+  LThread := TThread.CreateAnonymousThread(
+    procedure
+    begin
+      try
+        Ctx.Plugin('offthread', procedure(C: IContext) begin end);
+      except
+        on E: EOasisError do
+          LRaised := True;
+      end;
+    end);
+  LThread.FreeOnTerminate := False;
+  try
+    LThread.Start;
+    while not LThread.Finished do
+      TThread.Sleep(5);
+  finally
+    LThread.Free;
+  end;
+  Assert.IsTrue(LRaised);
+  Ctx.Dispose;
+end;
+
+type
+  PThreadID = ^TThreadID;
+
+  IExtraSvc = interface
+    ['{22222222-0000-0000-0000-000000000099}']
+    function Ping: Integer;
+  end;
+
+  TExtraSvcImpl = class(TInterfacedObject, IExtraSvc)
+  public
+    function Ping: Integer;
+  end;
+
+function TExtraSvcImpl.Ping: Integer;
+begin
+  Result := 42;
+end;
+
+procedure AttachTidCleanup(const Ctx: IContext; ACount: PInteger; ATid: PThreadID);
+begin
+  Ctx.Effects.AddCleanup(
+    procedure
+    begin
+      Inc(ACount^);
+      ATid^ := TThread.CurrentThread.ThreadID;
+    end);
+end;
+
+procedure AttachPluginTidCleanup(const Ctx: IContext; ACount: PInteger; ATid: PThreadID);
+begin
+  Ctx.Plugin('p',
+    procedure(C: IContext)
+    begin
+      C.Effects.AddCleanup(
+        procedure
+        begin
+          Inc(ACount^);
+          ATid^ := TThread.CurrentThread.ThreadID;
+        end);
+    end);
+end;
+
+procedure TContextTests.Cross_Thread_Final_Release_Of_Undisposed_Context_No_Raise_Or_Leak;
+var
+  LCtx: IContext;
+  LRootCount, LPluginCount: Integer;
+  LRootTid, LPluginTid, LWorkerTid, LMainTid: TThreadID;
+  LWorkerErr: string;
+  LThread: TThread;
+begin
+  LRootCount := 0;
+  LPluginCount := 0;
+  LRootTid := 0;
+  LPluginTid := 0;
+  LWorkerTid := 0;
+  LMainTid := TThread.CurrentThread.ThreadID;
+  LWorkerErr := '';
+
+  LCtx := TContext.Create('root');
+  AttachTidCleanup(LCtx, @LRootCount, @LRootTid);
+  AttachPluginTidCleanup(LCtx, @LPluginCount, @LPluginTid);
+
+  LThread := TThread.CreateAnonymousThread(
+    procedure
+    begin
+      LWorkerTid := TThread.CurrentThread.ThreadID;
+      try
+        LCtx := nil;
+      except
+        on E: Exception do
+          LWorkerErr := E.ClassName + ': ' + E.Message;
+      end;
+    end);
+  LThread.FreeOnTerminate := False;
+  try
+    LThread.Start;
+    while not LThread.Finished do
+      TThread.Sleep(5);
+  finally
+    LThread.Free;
+  end;
+
+  Assert.AreEqual('', LWorkerErr);
+  Assert.AreEqual(1, LRootCount);
+  Assert.AreEqual(1, LPluginCount);
+  Assert.IsTrue((LWorkerTid <> 0) and (LWorkerTid <> LMainTid));
+  Assert.AreEqual(LWorkerTid, LRootTid);
+  Assert.AreEqual(LWorkerTid, LPluginTid);
+end;
+
+procedure TContextTests.Reload_By_Name_Preserves_Order_When_Earlier_Plugin_Unloaded_During_Dispose;
+var
+  Ctx: IContext;
+  LTrace: TList<string>;
+  LCascaded: Boolean;
+begin
+  LTrace := TList<string>.Create;
+  try
+    LCascaded := False;
+    Ctx := TContext.Create('root');
+    Ctx.Plugin(TRecordingPlugin.Create('a', LTrace));
+    Ctx.Plugin('b',
+      procedure(C: IContext)
+      begin
+        LTrace.Add('b.apply');
+        C.Effects.AddCleanup(
+          procedure
+          begin
+            LTrace.Add('b.unload');
+            if not LCascaded then
+            begin
+              LCascaded := True;
+              C.Unload('a');
+            end;
+          end);
+      end);
+    Ctx.Plugin(TRecordingPlugin.Create('c', LTrace));
+
+    Assert.IsTrue(Ctx.Reload('b'));
+    Assert.AreEqual(fsDisposed, Ctx.PluginState('a'));
+    Assert.AreEqual(fsActive, Ctx.PluginState('b'));
+    Assert.AreEqual(fsActive, Ctx.PluginState('c'));
+
+    LTrace.Clear;
+    Ctx.Dispose;
+    Assert.AreEqual(2, LTrace.Count);
+    Assert.AreEqual('c.unload', LTrace[0]);
+    Assert.AreEqual('b.unload', LTrace[1]);
+  finally
+    LTrace.Free;
+  end;
+end;
+
+procedure TContextTests.Off_Thread_Service_And_Event_Registrations_During_Apply_Do_Not_Attach_To_Plugin_Fiber;
+var
+  Ctx: IContext;
+  LFgCount, LBgCount: Integer;
+begin
+  LFgCount := 0;
+  LBgCount := 0;
+  Ctx := TContext.Create('root');
+  Ctx.Plugin('p',
+    procedure(C: IContext)
+    var
+      LThread: TThread;
+    begin
+      C.Services.Register(ICounter, TCounterImpl.Create(1));
+      C.Events.On('fg', procedure(const A: array of const) begin Inc(LFgCount); end);
+      LThread := TThread.CreateAnonymousThread(
+        procedure
+        begin
+          C.Services.Register(IExtraSvc, TExtraSvcImpl.Create);
+          C.Events.On('bg', procedure(const A: array of const) begin Inc(LBgCount); end);
+        end);
+      LThread.FreeOnTerminate := False;
+      try
+        LThread.Start;
+        while not LThread.Finished do
+          TThread.Sleep(5);
+      finally
+        LThread.Free;
+      end;
+    end);
+
+  Assert.IsTrue(Ctx.Services.Has(ICounter));
+  Assert.IsTrue(Ctx.Services.Has(IExtraSvc));
+  Assert.IsTrue(Ctx.Unload('p'));
+
+  { Foreground fiber-owned registrations vanished on Unload('p') }
+  Assert.IsFalse(Ctx.Services.Has(ICounter));
+  Ctx.Events.Emit('fg', []);
+  Assert.AreEqual(0, LFgCount);
+
+  { Background registrations stayed attached to context scope, not 'p' fiber }
+  Assert.IsTrue(Ctx.Services.Has(IExtraSvc));
+  Ctx.Events.Emit('bg', []);
+  Assert.AreEqual(1, LBgCount);
+
+  { Still cleaned up when context itself disposes }
+  Ctx.Dispose;
+  Assert.IsFalse(Ctx.Services.Has(IExtraSvc));
+  Ctx.Events.Emit('bg', []);
+  Assert.AreEqual(1, LBgCount);
+end;
+
+procedure TContextTests.Custom_PluginActivator_Intercepts_Class_Plugin_Activation;
+var
+  LPrev: IPluginActivator;
+  LTrace: TList<string>;
+  LStub: TStubActivator;
+  LAct: IPluginActivator;
+  Ctx: IContext;
+  LPluginObj: TRecordingPlugin;
+  LPluginPtr: Pointer;
+begin
+  LTrace := TList<string>.Create;
+  try
+    LPrev := TContext.PluginActivator;
+    try
+      LStub := TStubActivator.Create(LTrace);
+      LAct := LStub;
+      TContext.SetPluginActivator(LAct);
+
+      Ctx := TContext.Create('root');
+      LPluginObj := TRecordingPlugin.Create('p', LTrace);
+      LPluginPtr := LPluginObj;
+      Ctx.Plugin(LPluginObj);
+
+      Assert.AreEqual(LPluginPtr, LStub.Target);
+      Assert.AreEqual(2, LTrace.Count);
+      Assert.AreEqual('activator.activate', LTrace[0]);
+      Assert.AreEqual('p.apply', LTrace[1]);
+
+      Assert.IsTrue(Ctx.Unload('p'));
+      Assert.AreEqual(4, LTrace.Count);
+      Assert.AreEqual('p.unload', LTrace[2]);
+      Assert.AreEqual('activator.cleanup', LTrace[3]);
+
+      TContext.SetPluginActivator(nil);
+      LTrace.Clear;
+      Ctx.Plugin(TRecordingPlugin.Create('q', LTrace));
+      Assert.AreEqual(fsActive, Ctx.PluginState('q'));
+      Assert.AreEqual(1, LTrace.Count);
+      Assert.AreEqual('q.apply', LTrace[0]);
+
+      Ctx.Dispose;
+      Assert.AreEqual(2, LTrace.Count);
+      Assert.AreEqual('q.unload', LTrace[1]);
+    finally
+      TContext.SetPluginActivator(LPrev);
+    end;
+  finally
+    LTrace.Free;
+  end;
 end;
 
 initialization

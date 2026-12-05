@@ -3,8 +3,8 @@
 interface
 
 uses
-  DUnitX.TestFramework, System.SysUtils,
-  Oasis.Errors, Oasis.Services;
+  DUnitX.TestFramework, System.SysUtils, System.Classes, System.SyncObjs,
+  Oasis.Errors, Oasis.Services, Oasis.Inject;
 
 type
   ICounter = interface
@@ -40,6 +40,15 @@ type
 
     [Test]
     procedure Register_Fires_OnServiceAdded;
+
+    [Test]
+    procedure Child_Lazy_Factory_Can_Decorate_Parent_Same_GUID;
+
+    [Test]
+    procedure Concurrent_Register_And_Resolve_Stress;
+
+    [Test]
+    procedure Injector_InvalidateModule_Clears_Cached_Class;
   end;
 
 implementation
@@ -124,6 +133,154 @@ begin
   Assert.IsTrue(LFired);
 end;
 
+type
+  TInjectedSample = class
+  public
+    [Inject]
+    FCounter: ICounter;
+  end;
+
+function MakeConstCounterFactory(AValue: Integer): TFunc<IInterface>;
+begin
+  Result := function: IInterface
+            begin
+              Result := TCounter.Create(AValue);
+            end;
+end;
+
+procedure TServicesTests.Child_Lazy_Factory_Can_Decorate_Parent_Same_GUID;
+var
+  RParent, RChild: IServiceRegistry;
+
+  procedure VerifySelfCycleRaises;
+  var
+    LCycObj: TServiceRegistry;
+    LCyc: IServiceRegistry;
+  begin
+    LCycObj := TServiceRegistry.Create(nil);
+    LCyc := LCycObj;
+    LCycObj.RegisterFactory(ICounter,
+      function: IInterface
+      begin
+        Result := LCycObj.Get(ICounter);
+      end);
+    Assert.WillRaise(
+      procedure begin LCycObj.Get(ICounter); end,
+      EOasisServiceFactoryError);
+    Assert.IsTrue(LCyc.Has(ICounter));
+  end;
+
+begin
+  RParent := TServiceRegistry.Create(nil);
+  RChild := TServiceRegistry.Create(RParent);
+  RParent.RegisterFactory(ICounter, MakeConstCounterFactory(10));
+  RChild.RegisterFactory(ICounter,
+    function: IInterface
+    var
+      LBase: ICounter;
+    begin
+      LBase := RParent.Get(ICounter) as ICounter;
+      Result := TCounter.Create(LBase.Value + 5);
+    end);
+  Assert.AreEqual(15, (RChild.Get(ICounter) as ICounter).Value);
+
+  { True self-cycle on the same registry still raises }
+  VerifySelfCycleRaises;
+end;
+
+procedure TServicesTests.Concurrent_Register_And_Resolve_Stress;
+var
+  R: IServiceRegistry;
+  LStop: Integer;
+  LWorkers: array[0..3] of TThread;
+  LErrors: array[0..3] of string;
+  I: Integer;
+
+  function SpawnReader(AIdx: Integer): TThread;
+  begin
+    Result := TThread.CreateAnonymousThread(
+      procedure
+      var
+        LInst: IInterface;
+        LCnt: ICounter;
+      begin
+        try
+          while TInterlocked.CompareExchange(LStop, 0, 0) = 0 do
+            if R.Resolve(ICounter, LInst) and Supports(LInst, ICounter, LCnt) then
+              if LCnt.Value < 0 then
+                raise Exception.Create('invalid value');
+        except
+          on E: Exception do
+            LErrors[AIdx] := E.ClassName + ': ' + E.Message;
+        end;
+      end);
+    Result.FreeOnTerminate := False;
+  end;
+
+begin
+  LStop := 0;
+  R := TServiceRegistry.Create(nil);
+  R.Register(ICounter, TCounter.Create(0));
+  for I := 0 to High(LWorkers) do
+  begin
+    LErrors[I] := '';
+    LWorkers[I] := SpawnReader(I);
+    LWorkers[I].Start;
+  end;
+  try
+    for I := 1 to 200 do
+    begin
+      R.Register(ICounter, TCounter.Create(I));
+      if (I mod 25) = 0 then
+        R.Unregister(ICounter);
+    end;
+  finally
+    TInterlocked.Exchange(LStop, 1);
+    for I := 0 to High(LWorkers) do
+    begin
+      while not LWorkers[I].Finished do
+        TThread.Sleep(2);
+      LWorkers[I].Free;
+    end;
+  end;
+  for I := 0 to High(LErrors) do
+    Assert.AreEqual('', LErrors[I]);
+end;
+
+procedure TServicesTests.Injector_InvalidateModule_Clears_Cached_Class;
+var
+  R: IServiceRegistry;
+  LObj: TInjectedSample;
+begin
+  R := TServiceRegistry.Create(nil);
+  R.Register(ICounter, TCounter.Create(7));
+  LObj := TInjectedSample.Create;
+  try
+    TOasisInjector.InvalidateClass(TInjectedSample);
+    Assert.IsFalse(TOasisInjector.IsCached(TInjectedSample));
+
+    TOasisInjector.Populate(LObj, R);
+    Assert.IsTrue(TOasisInjector.IsCached(TInjectedSample));
+    Assert.AreEqual(7, LObj.FCounter.Value);
+    TOasisInjector.Clear(LObj);
+    Assert.IsNull(LObj.FCounter);
+
+    TOasisInjector.InvalidateClass(TInjectedSample);
+    Assert.IsFalse(TOasisInjector.IsCached(TInjectedSample));
+
+    TOasisInjector.Populate(LObj, R);
+    Assert.IsTrue(TOasisInjector.IsCached(TInjectedSample));
+    TOasisInjector.InvalidateModule(NativeInt(FindClassHInstance(TInjectedSample)));
+    Assert.IsFalse(TOasisInjector.IsCached(TInjectedSample));
+
+    TOasisInjector.Populate(LObj, R);
+    Assert.IsTrue(TOasisInjector.IsCached(TInjectedSample));
+    Assert.AreEqual(7, LObj.FCounter.Value);
+    TOasisInjector.Clear(LObj);
+  finally
+    LObj.Free;
+  end;
+end;
 initialization
   TDUnitX.RegisterTestFixture(TServicesTests);
 

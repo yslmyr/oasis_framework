@@ -3,9 +3,9 @@
 interface
 
 uses
-  DUnitX.TestFramework, System.SysUtils, System.Generics.Collections,
+  DUnitX.TestFramework, System.SysUtils, System.Classes, System.Rtti,
+  System.Generics.Collections,
   Oasis.Types, Oasis.Errors, Oasis.Effects, Oasis.Events;
-
 type
   [TestFixture]
   TEventsTests = class
@@ -27,6 +27,24 @@ type
 
     [Test]
     procedure Emit_Bubbles_To_Parent_Bus;
+
+    [Test]
+    procedure On_Variants_Return_Idempotent_Disposers_With_And_Without_Scope;
+
+    [Test]
+    procedure Waterfall_Forwards_Modified_Args_To_Next_Listener;
+
+    [Test]
+    procedure Waterfall_Bubbles_To_Parent_Bus_With_Veto_And_Args;
+
+    [Test]
+    procedure Waterfall_Listener_Exception_Aborts_And_Raises_EOasisEventError;
+
+    [Test]
+    procedure Waterfall_Stashed_Next_After_Return_Is_Safe_NoOp;
+
+    [Test]
+    procedure Waterfall_Cross_Thread_Next_While_Running_And_After_Return_Is_Safe_NoOp;
   end;
 
 implementation
@@ -156,6 +174,258 @@ begin
   Assert.IsTrue(LRootHeard);
   LForkScope.Dispose;
   LRootScope.Dispose;
+end;
+
+procedure TEventsTests.On_Variants_Return_Idempotent_Disposers_With_And_Without_Scope;
+var
+  LScope: IEffectScope;
+  LBus: IEventBus;
+  LEmitHits, LWfHits, LBailHits, LValHits, LScopedHits: Integer;
+  DEmit, DWf, DBail, DVal, DScoped: TDisposer;
+begin
+  LEmitHits := 0;
+  LWfHits := 0;
+  LBailHits := 0;
+  LValHits := 0;
+  LScopedHits := 0;
+
+  { Unscoped bus (FOwner = nil) }
+  LBus := TEventBus.Create(nil, nil);
+  DEmit := LBus.On('e', procedure(const A: array of const) begin Inc(LEmitHits); end);
+  DWf := LBus.OnWaterfall('w', procedure(const A: array of const; const N: TWaterfallNext) begin Inc(LWfHits); N(A); end);
+  DBail := LBus.OnBail('b', function(const A: array of const): TValue begin Inc(LBailHits); Result := 'ok'; end);
+  DVal := LBus.OnValue('v', procedure(const V: TValue) begin Inc(LValHits); end);
+  Assert.IsTrue(Assigned(DEmit) and Assigned(DWf) and Assigned(DBail) and Assigned(DVal));
+
+  LBus.Emit('e', []);
+  LBus.Waterfall('w', []);
+  LBus.Bail('b', []);
+  LBus.EmitValue('v', 1);
+
+  DEmit(); DEmit();
+  DWf(); DWf();
+  DBail(); DBail();
+  DVal(); DVal();
+
+  LBus.Emit('e', []);
+  LBus.Waterfall('w', []);
+  LBus.Bail('b', []);
+  LBus.EmitValue('v', 2);
+
+  Assert.AreEqual(1, LEmitHits);
+  Assert.AreEqual(1, LWfHits);
+  Assert.AreEqual(1, LBailHits);
+  Assert.AreEqual(1, LValHits);
+
+  { Scoped bus (FOwner <> nil): early manual disposer + scope Dispose }
+  LScope := TEffectScope.Create;
+  LBus := TEventBus.Create(LScope, nil);
+  DScoped := LBus.On('s', procedure(const A: array of const) begin Inc(LScopedHits); end);
+  Assert.IsTrue(Assigned(DScoped));
+  LBus.Emit('s', []);
+  DScoped();
+  DScoped();
+  LBus.Emit('s', []);
+  LScope.Dispose;
+  Assert.AreEqual(1, LScopedHits);
+end;
+
+procedure TEventsTests.Waterfall_Forwards_Modified_Args_To_Next_Listener;
+var
+  LScope: IEffectScope;
+  LBus: IEventBus;
+  LSeen: Integer;
+begin
+  LSeen := -1;
+  LScope := TEffectScope.Create;
+  LBus := TEventBus.Create(LScope, nil);
+  LBus.OnWaterfall('w',
+    procedure(const A: array of const; const ANext: TWaterfallNext)
+    begin
+      Assert.AreEqual(1, A[0].VInteger);
+      ANext([42]);
+    end);
+  LBus.OnWaterfall('w',
+    procedure(const A: array of const; const ANext: TWaterfallNext)
+    begin
+      LSeen := A[0].VInteger;
+      ANext(A);
+    end);
+  Assert.IsTrue(LBus.Waterfall('w', [1]));
+  Assert.AreEqual(42, LSeen);
+  LScope.Dispose;
+end;
+
+procedure TEventsTests.Waterfall_Bubbles_To_Parent_Bus_With_Veto_And_Args;
+var
+  LRootScope, LForkScope: IEffectScope;
+  LRootBus, LForkBus: IEventBus;
+  LParentSeen: Integer;
+  LParentVeto, LChildVeto: Boolean;
+begin
+  LParentSeen := 0;
+  LParentVeto := False;
+  LChildVeto := False;
+  LRootScope := TEffectScope.Create;
+  LForkScope := TEffectScope.Create;
+  LRootBus := TEventBus.Create(LRootScope, nil);
+  LForkBus := TEventBus.Create(LForkScope, LRootBus);
+
+  { Empty chain completes }
+  Assert.IsTrue(LForkBus.Waterfall('w', []));
+
+  LForkBus.OnWaterfall('w',
+    procedure(const A: array of const; const ANext: TWaterfallNext)
+    begin
+      if not LChildVeto then
+        ANext([A[0].VInteger + 10]);
+    end);
+  LRootBus.OnWaterfall('w',
+    procedure(const A: array of const; const ANext: TWaterfallNext)
+    begin
+      LParentSeen := A[0].VInteger;
+      if not LParentVeto then
+        ANext(A);
+    end);
+
+  Assert.IsTrue(LForkBus.Waterfall('w', [5]));
+  Assert.AreEqual(15, LParentSeen);
+
+  LParentVeto := True;
+  Assert.IsFalse(LForkBus.Waterfall('w', [6]));
+  Assert.AreEqual(16, LParentSeen);
+
+  LParentVeto := False;
+  LChildVeto := True;
+  LParentSeen := -1;
+  Assert.IsFalse(LForkBus.Waterfall('w', [7]));
+  Assert.AreEqual(-1, LParentSeen);
+
+  LForkScope.Dispose;
+  LRootScope.Dispose;
+end;
+
+procedure TEventsTests.Waterfall_Listener_Exception_Aborts_And_Raises_EOasisEventError;
+var
+  LScope: IEffectScope;
+  LBus: IEventBus;
+  LSecondRan: Boolean;
+begin
+  LSecondRan := False;
+  LScope := TEffectScope.Create;
+  LBus := TEventBus.Create(LScope, nil);
+  LBus.OnWaterfall('w',
+    procedure(const A: array of const; const ANext: TWaterfallNext)
+    begin
+      raise Exception.Create('wf-boom');
+    end);
+  LBus.OnWaterfall('w',
+    procedure(const A: array of const; const ANext: TWaterfallNext)
+    begin
+      LSecondRan := True;
+      ANext(A);
+    end);
+  Assert.WillRaise(procedure begin LBus.Waterfall('w', []); end, EOasisEventError);
+  Assert.IsFalse(LSecondRan);
+  LScope.Dispose;
+end;
+
+procedure TEventsTests.Waterfall_Stashed_Next_After_Return_Is_Safe_NoOp;
+var
+  LScope: IEffectScope;
+  LBus: IEventBus;
+  LStashed: TWaterfallNext;
+  LSecondRan: Boolean;
+begin
+  LSecondRan := False;
+  LStashed := nil;
+  LScope := TEffectScope.Create;
+  LBus := TEventBus.Create(LScope, nil);
+  LBus.OnWaterfall('w',
+    procedure(const A: array of const; const ANext: TWaterfallNext)
+    begin
+      LStashed := ANext;   { veto now, stash callback }
+    end);
+  LBus.OnWaterfall('w',
+    procedure(const A: array of const; const ANext: TWaterfallNext)
+    begin
+      LSecondRan := True;
+      ANext(A);
+    end);
+  Assert.IsFalse(LBus.Waterfall('w', [1]));
+  Assert.IsTrue(Assigned(LStashed));
+  LStashed([99]);   { must be a safe no-op after Waterfall finished }
+  Assert.IsFalse(LSecondRan);
+  LStashed := nil;
+  LScope.Dispose;
+end;
+
+procedure TEventsTests.Waterfall_Cross_Thread_Next_While_Running_And_After_Return_Is_Safe_NoOp;
+var
+  LScope: IEffectScope;
+  LBus: IEventBus;
+  LStashed: TWaterfallNext;
+  LSecondCount, LSeenVal: Integer;
+  LThread: TThread;
+begin
+  LSecondCount := 0;
+  LSeenVal := 0;
+  LStashed := nil;
+  LScope := TEffectScope.Create;
+  LBus := TEventBus.Create(LScope, nil);
+  LBus.OnWaterfall('w',
+    procedure(const A: array of const; const ANext: TWaterfallNext)
+    var
+      LBgNext: TWaterfallNext;
+      LBgThread: TThread;
+    begin
+      LStashed := ANext;
+      LBgNext := ANext;
+      { Cross-thread Next while Waterfall is still running must be ignored. }
+      LBgThread := TThread.CreateAnonymousThread(
+        procedure
+        begin
+          LBgNext([42]);
+        end);
+      LBgThread.FreeOnTerminate := False;
+      try
+        LBgThread.Start;
+        while not LBgThread.Finished do
+          TThread.Sleep(5);
+      finally
+        LBgThread.Free;
+      end;
+      Assert.AreEqual(0, LSecondCount);
+      ANext([7]);
+    end);
+  LBus.OnWaterfall('w',
+    procedure(const A: array of const; const ANext: TWaterfallNext)
+    begin
+      Inc(LSecondCount);
+      if (Length(A) >= 1) and (A[0].VType = vtInteger) then
+        LSeenVal := A[0].VInteger;
+      ANext(A);
+    end);
+  Assert.IsTrue(LBus.Waterfall('w', [1]));
+  Assert.AreEqual(1, LSecondCount);
+  Assert.AreEqual(7, LSeenVal);
+
+  LThread := TThread.CreateAnonymousThread(
+    procedure
+    begin
+      LStashed([99]);
+    end);
+  LThread.FreeOnTerminate := False;
+  try
+    LThread.Start;
+    while not LThread.Finished do
+      TThread.Sleep(5);
+  finally
+    LThread.Free;
+  end;
+  Assert.AreEqual(1, LSecondCount);
+  LStashed := nil;
+  LScope.Dispose;
 end;
 
 initialization

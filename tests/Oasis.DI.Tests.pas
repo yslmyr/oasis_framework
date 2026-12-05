@@ -896,7 +896,8 @@ end;
 
 procedure TFactoryTests.Concurrent_First_Resolve_Converges_On_Winner_Memo;
 var
-  R: IServiceRegistry;
+  RObj: TServiceRegistry; { class ref for closures (avoids refcount cycle via $ActRec) }
+  R: IServiceRegistry;    { ownership anchor }
   EStarted, EResume: TEvent;
   Worker: TThread;
   MGet, WGet: IInterface;
@@ -912,8 +913,9 @@ begin
   EStarted := TEvent.Create(nil, True, False, '');
   EResume := TEvent.Create(nil, True, False, '');
   try
-    R := TServiceRegistry.Create(nil);
-    R.RegisterFactory(IGreetService,
+    RObj := TServiceRegistry.Create(nil);
+    R := RObj;
+    RObj.RegisterFactory(IGreetService,
       function: IInterface
       begin
         Inc(Calls);
@@ -927,14 +929,14 @@ begin
     Worker := TThread.CreateAnonymousThread(
       procedure
       begin
-        WGet := R.Get(IGreetService);
+        WGet := RObj.Get(IGreetService);
       end);
     Worker.FreeOnTerminate := False;
     Worker.Start;
     Assert.AreEqual(Ord(wrSignaled), Ord(EStarted.WaitFor(5000)),
       'worker never entered build #1');
-    MGet := R.Get(IGreetService);   { build #2 on the main thread, memoizes }
-    EResume.SetEvent;               { build #1 resumes: its write must converge }
+    MGet := RObj.Get(IGreetService);   { build #2 on the main thread, memoizes }
+    EResume.SetEvent;                  { build #1 resumes: its write must converge }
     for I := 1 to 1000 do
     begin
       if Worker.Finished then
@@ -944,6 +946,7 @@ begin
     Assert.IsTrue(Worker.Finished, 'worker Get did not finish');
     Assert.AreEqual(2, Calls);
     Assert.IsTrue(MGet = WGet, 'racing resolves must converge on the single memo');
+    Assert.IsTrue(R.Has(IGreetService));
     Worker.Free;
   finally
     EStarted.Free;

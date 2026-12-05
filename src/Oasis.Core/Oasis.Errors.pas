@@ -12,7 +12,6 @@ type
   EOasisError = class(Exception);
 
   EOasisServiceNotFound = class(EOasisError);
-
   { Base for aggregated multi-failure errors (dispose / event dispatch). }
   EOasisAggregateError = class abstract (EOasisError)
   strict private
@@ -37,9 +36,21 @@ type
 
   { DI: [Inject] field scan/populate failures (declaration or runtime). }
   EOasisInjectError = class(EOasisError);
-
   { DI: service factory raised / circular lazy build / bridge resolve failure. }
   EOasisServiceFactoryError = class(EOasisError);
+
+  { Accumulates non-fatal errors across multi-step operations (teardown,
+    event dispatch) while preserving exception class names. }
+  TOasisErrorBag = record
+  strict private
+    FMessages: TArray<string>;
+    FCount: Integer;
+  public
+    procedure Add(const AMessage: string); overload;
+    procedure Add(const E: Exception); overload;
+    function  HasErrors: Boolean;
+    function  ToArray: TArray<string>;
+  end;
 
 implementation
 
@@ -75,6 +86,37 @@ end;
 constructor EOasisEventError.Create(const AMessages: TArray<string>);
 begin
   inherited Create('One or more event listeners raised:', AMessages);
+end;
+
+{ TOasisErrorBag }
+
+procedure TOasisErrorBag.Add(const AMessage: string);
+begin
+  if FCount = Length(FMessages) then
+  begin
+    if Length(FMessages) = 0 then
+      SetLength(FMessages, 4)
+    else
+      SetLength(FMessages, Length(FMessages) * 2);
+  end;
+  FMessages[FCount] := AMessage;
+  Inc(FCount);
+end;
+
+procedure TOasisErrorBag.Add(const E: Exception);
+begin
+  if E <> nil then
+    Add(E.ClassName + ': ' + E.Message);
+end;
+
+function TOasisErrorBag.HasErrors: Boolean;
+begin
+  Result := FCount > 0;
+end;
+
+function TOasisErrorBag.ToArray: TArray<string>;
+begin
+  Result := Copy(FMessages, 0, FCount);
 end;
 
 end.

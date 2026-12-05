@@ -14,9 +14,9 @@ contains
   Oasis.TypedEvents,
   Oasis.Effects,
   Oasis.Services,
-  Oasis.Inject,
   Oasis.Events,
   Oasis.Context,
+  Oasis.Inject,
   Oasis.Plugin;
 
 end.

@@ -16,12 +16,17 @@
   chain) for genuine sub-scoping. Dispose order: children (reverse) -> fibers
   (reverse mount order) -> context effects; failures aggregate into
   EOasisDisposeError. Idempotent. A plugin Apply that raises has its partial
-  effects rolled back; the rest keep mounting (fault isolation). }
+  effects rolled back; the rest keep mounting (fault isolation).
+
+  THREAD MODEL: Context lifecycle methods (Plugin, Fork, Dispose, Reload,
+  Unload, PluginState, SetOnPluginFailed) are bound to the owning thread that
+  created the context and raise EOasisError on cross-thread calls. Runtime
+  Service/Event lookups and emissions remain thread-safe. }
 
 interface
 
 uses
-  System.SysUtils, System.Generics.Collections,
+  System.SysUtils, System.Classes, System.Generics.Collections,
   Oasis.Types, Oasis.Errors, Oasis.Effects, Oasis.Services, Oasis.Events;
 
 type
@@ -87,6 +92,14 @@ type
   TEventBusFactory = reference to function(AOwner: IEffectScope;
                                            AParent: IEventBus): IEventBus;
 
+  { Optional hook invoked before APlugin.Apply when mounting an IPlugin class
+    instance (e.g., [Inject] field population & cleanup registered by
+    Oasis.Inject). Keeps Oasis.Context decoupled from concrete DI strategies. }
+  IPluginActivator = interface
+    ['{7F8E9D0C-1B2A-4F3E-8D9C-0A1B2C3D4E5F}']
+    procedure Activate(APluginObj: TObject; const Ctx: IContext);
+  end;
+
   TContext = class(TInterfacedObject, IContext)
   strict private type
     TPluginEntry = record
@@ -99,6 +112,7 @@ type
   strict private
     FName: string;
     FParent: IContext;
+    FOwnerThreadID: TThreadID;
     FContextEffects: IEffectScope;
     FServices: IServiceRegistry;
     FEvents: IEventBus;
@@ -107,12 +121,18 @@ type
     FActiveFiber: IEffectScope;
     FDisposed: Boolean;
     FOnPluginFailed: TPluginFailedEvent;
+    procedure CheckOwnerThread;
+    procedure DisposeInternal(ACheckThread: Boolean);
+    function  FindPluginByFiber(const AFiber: IEffectScope): Integer;
     procedure MountUnderFreshFiber(const AName: string; AApply: TProc<IContext>;
-                                   AReturned: TFunc<IContext, TDisposer>);
+                                   AReturned: TFunc<IContext, TDisposer>;
+                                   AInsertAt: Integer = -1);
     function  CreateEventBus(AParent: IEventBus): IEventBus;
   public
     constructor Create(const AName: string; AParent: IContext = nil);
     class procedure SetEventBusFactory(AFactory: TEventBusFactory); static;
+    class function  PluginActivator: IPluginActivator; static;
+    class procedure SetPluginActivator(const AActivator: IPluginActivator); static;
     destructor Destroy; override;
     function  Parent: IContext;
     function  Name: string;
@@ -126,6 +146,7 @@ type
     procedure Plugin(const AName: string; AFn: TFunc<IContext, TDisposer>); overload;
     function  Fork(const AName: string = ''): IContext;
     procedure Dispose;
+    procedure DisposeUnchecked;
     procedure Reload; overload;
     function  Reload(const AName: string): Boolean; overload;
     function  Unload(const AName: string): Boolean;
@@ -136,10 +157,11 @@ type
 implementation
 
 uses
-  Oasis.Inject;
+  System.Math;
 
 var
   GEventBusFactory: TEventBusFactory;
+  GPluginActivator: IPluginActivator;
 
 { TContext }
 
@@ -148,11 +170,13 @@ begin
   inherited Create;
   FName := AName;
   FParent := AParent;
+  FOwnerThreadID := TThread.CurrentThread.ThreadID;
   FContextEffects := TEffectScope.Create;
   if AParent <> nil then
     FServices := TServiceRegistry.Create(AParent.Services)
   else
     FServices := TServiceRegistry.Create(nil);
+  FServices.SetOwnerScope(FContextEffects);
   if AParent <> nil then
     FEvents := CreateEventBus(AParent.Events)
   else
@@ -163,7 +187,11 @@ end;
 
 destructor TContext.Destroy;
 begin
-  Dispose;
+  try
+    DisposeUnchecked;
+  except
+    on EOasisDisposeError do ;
+  end;
   FPlugins.Free;
   FChildren.Free;
   inherited Destroy;
@@ -187,9 +215,36 @@ begin
   GEventBusFactory := AFactory;
 end;
 
+class function TContext.PluginActivator: IPluginActivator;
+begin
+  Result := GPluginActivator;
+end;
+
+class procedure TContext.SetPluginActivator(const AActivator: IPluginActivator);
+begin
+  GPluginActivator := AActivator;
+end;
+
 procedure TContext.SetOnPluginFailed(AHandler: TPluginFailedEvent);
 begin
+  CheckOwnerThread;
   FOnPluginFailed := AHandler;
+end;
+
+procedure TContext.CheckOwnerThread;
+begin
+  if TThread.CurrentThread.ThreadID <> FOwnerThreadID then
+    raise EOasisError.Create('Context lifecycle operations must run on the owning thread');
+end;
+
+function TContext.FindPluginByFiber(const AFiber: IEffectScope): Integer;
+var
+  I: Integer;
+begin
+  for I := 0 to FPlugins.Count - 1 do
+    if FPlugins[I].Fiber = AFiber then
+      Exit(I);
+  Result := -1;
 end;
 
 function TContext.Parent: IContext;
@@ -209,7 +264,7 @@ end;
 
 function TContext.Effects: IEffectScope;
 begin
-  if FActiveFiber <> nil then
+  if (FActiveFiber <> nil) and (TThread.CurrentThread.ThreadID = FOwnerThreadID) then
     Result := FActiveFiber
   else
     Result := FContextEffects;
@@ -231,31 +286,40 @@ begin
 end;
 
 procedure TContext.MountUnderFreshFiber(const AName: string;
-  AApply: TProc<IContext>; AReturned: TFunc<IContext, TDisposer>);
+  AApply: TProc<IContext>; AReturned: TFunc<IContext, TDisposer>;
+  AInsertAt: Integer);
 var
   LFiber: IEffectScope;
   LPrev: IEffectScope;
   LDisp: TDisposer;
   LEntry: TPluginEntry;
-  LIndex: Integer;
+  LIdx: Integer;
 begin
+  CheckOwnerThread;
+  if FDisposed then
+    raise EOasisError.Create('Cannot mount plugin on a disposed context');
   LFiber := TEffectScope.Create;
   LEntry.Name := AName;
   LEntry.Apply := AApply;
   LEntry.Returned := AReturned;
   LEntry.Fiber := LFiber;
   LEntry.State := fsLoading;
-  FPlugins.Add(LEntry);        { registered up-front so PluginState sees fsLoading }
-  LIndex := FPlugins.Count - 1;
-  LPrev := FActiveFiber;        // save (nested mounts restore it)
+  if (AInsertAt >= 0) and (AInsertAt < FPlugins.Count) then
+    FPlugins.Insert(AInsertAt, LEntry)
+  else
+    FPlugins.Add(LEntry);    { registered up-front so PluginState sees fsLoading }
+  LPrev := FActiveFiber;     // save (nested mounts restore it)
   FActiveFiber := LFiber;
-  { While Apply runs, the event bus's owner is this fiber: listeners the plugin
-    registers are auto-unsubscribed when the fiber is disposed (per-plugin
-    unload/reload) instead of waiting for context teardown. }
-  FEvents.SetOwnerScope(LFiber);
-  { Services registered during Apply are fiber-owned too: they unregister when
-    the fiber disposes (provider unload/reload), firing OnServiceRemoved. }
-  FServices.SetOwnerScope(LFiber);
+  { While Apply runs on the owning thread, scope service/event registrations
+    for this thread to the plugin fiber (leaving background threads unaffected). }
+  if (FEvents as TObject) is TEventBus then
+    TEventBus(FEvents as TObject).SetThreadOwnerScope(LFiber)
+  else
+    FEvents.SetOwnerScope(LFiber);
+  if (FServices as TObject) is TServiceRegistry then
+    TServiceRegistry(FServices as TObject).SetThreadOwnerScope(LFiber)
+  else
+    FServices.SetOwnerScope(LFiber);
   try
     try
       if Assigned(AApply) then
@@ -279,46 +343,67 @@ begin
         except
           on EOasisDisposeError do ;
         end;
-        FPlugins.List[LIndex].Fiber := nil;
-        FPlugins.List[LIndex].State := fsFailed;
+        LIdx := FindPluginByFiber(LFiber);
+        if LIdx >= 0 then
+        begin
+          FPlugins.List[LIdx].Fiber := nil;
+          FPlugins.List[LIdx].State := fsFailed;
+        end;
         if Assigned(FOnPluginFailed) then
-          try FOnPluginFailed(AName, E.Message); except end;
+          try
+            FOnPluginFailed(AName, E.Message);
+          except
+            on Exception do ;   { fault-isolation observer must not abort rollback }
+          end;
         Exit;   { failed plugin keeps no side-effects }
       end;
     end;
   finally
     FActiveFiber := LPrev;
-    FServices.SetOwnerScope(Effects); // ditto for service registrations
-    FEvents.SetOwnerScope(Effects);  // back to the enclosing active scope
+    if (FServices as TObject) is TServiceRegistry then
+      TServiceRegistry(FServices as TObject).SetThreadOwnerScope(LPrev)
+    else
+      FServices.SetOwnerScope(Effects); // ditto for service registrations
+    if (FEvents as TObject) is TEventBus then
+      TEventBus(FEvents as TObject).SetThreadOwnerScope(LPrev)
+    else
+      FEvents.SetOwnerScope(Effects);  // back to the enclosing active scope
   end;
-  FPlugins.List[LIndex].State := fsActive;
+  LIdx := FindPluginByFiber(LFiber);
+  if LIdx >= 0 then
+    FPlugins.List[LIdx].State := fsActive;
 end;
+
 procedure TContext.Plugin(APlugin: IPlugin);
 var
   LPlugin: IPlugin;
   LObj: TObject;
 begin
+  CheckOwnerThread;
+  if APlugin = nil then
+    raise EOasisError.Create('Plugin cannot be nil');
   LPlugin := APlugin;
   { Plain-class plugins only (aggregated implementations raise here, spec 9). }
   LObj := LPlugin as TObject;
   MountUnderFreshFiber(APlugin.PluginName,
     procedure(C: IContext)
+    var
+      LActivator: IPluginActivator;
     begin
       { Keep the plugin alive for the lifetime of its fiber: its cleanups may
         capture the plugin object via Self. Registered first so it is released
         last (after the plugin's own cleanups run). }
       C.Effects.AddDisposable(LPlugin);
-      { Field-clear BEFORE any user cleanup registration => runs AFTER them
-        (LIFO): user cleanups still see injected fields, the fields are nil'd
-        before the plugin object is released. Order contract: spec 3.3 / A.9. }
-      C.Effects.AddCleanup(procedure begin TOasisInjector.Clear(LObj); end);
-      TOasisInjector.Populate(LObj, C.Services);
+      LActivator := GPluginActivator;
+      if LActivator <> nil then
+        LActivator.Activate(LObj, C);
       LPlugin.Apply(C);
     end, nil);
 end;
 
 procedure TContext.Plugin(const AName: string; AFn: TProc<IContext>);
 begin
+  CheckOwnerThread;
   { AFn is stored and re-run by Reload; anonymous-method captures are
     compiler-managed (refcounted), so passing the caller's closure directly is
     safe - no wrapper needed. }
@@ -327,6 +412,7 @@ end;
 
 procedure TContext.Plugin(const AName: string; AFn: TFunc<IContext, TDisposer>);
 begin
+  CheckOwnerThread;
   { Same direct-pass reasoning as the TProc overload above. }
   MountUnderFreshFiber(AName, nil, AFn);
 end;
@@ -335,6 +421,9 @@ function TContext.Fork(const AName: string): IContext;
 var
   LForkName: string;
 begin
+  CheckOwnerThread;
+  if FDisposed then
+    raise EOasisError.Create('Cannot fork a disposed context');
   if AName = '' then
     LForkName := FName + '.fork'
   else
@@ -344,26 +433,38 @@ begin
 end;
 
 procedure TContext.Dispose;
+begin
+  DisposeInternal(True);
+end;
+
+procedure TContext.DisposeUnchecked;
+begin
+  FOnPluginFailed := nil;
+  DisposeInternal(False);
+end;
+
+procedure TContext.DisposeInternal(ACheckThread: Boolean);
 var
   I: Integer;
-  LMsgs: TArray<string>;
-  LFailed: Boolean;
+  LErrors: TOasisErrorBag;
 begin
   if FDisposed then
     Exit;
+  if ACheckThread then
+    CheckOwnerThread;
   FDisposed := True;
-  LFailed := False;
+  FOnPluginFailed := nil;
+  LErrors := Default(TOasisErrorBag);
 
   for I := FChildren.Count - 1 downto 0 do
   try
-    FChildren[I].Dispose;
+    if (not ACheckThread) and ((FChildren[I] as TObject) is TContext) then
+      TContext(FChildren[I] as TObject).DisposeUnchecked
+    else
+      FChildren[I].Dispose;
   except
     on E: Exception do
-    begin
-      LFailed := True;
-      SetLength(LMsgs, Length(LMsgs) + 1);
-      LMsgs[High(LMsgs)] := E.Message;
-    end;
+      LErrors.Add(E);
   end;
   FChildren.Clear;
   for I := FPlugins.Count - 1 downto 0 do
@@ -374,11 +475,7 @@ begin
         FPlugins[I].Fiber.Dispose;
       except
         on E: Exception do
-        begin
-          LFailed := True;
-          SetLength(LMsgs, Length(LMsgs) + 1);
-          LMsgs[High(LMsgs)] := E.Message;
-        end;
+          LErrors.Add(E);
       end;
   end;
   FPlugins.Clear;
@@ -387,15 +484,15 @@ begin
     FContextEffects.Dispose;
   except
     on E: Exception do
-    begin
-      LFailed := True;
-      SetLength(LMsgs, Length(LMsgs) + 1);
-      LMsgs[High(LMsgs)] := E.Message;
-    end;
+      LErrors.Add(E);
   end;
+  if FServices <> nil then
+    FServices.SetOwnerScope(nil);
+  if FEvents <> nil then
+    FEvents.SetOwnerScope(nil);
 
-  if LFailed then
-    raise EOasisDisposeError.Create(LMsgs);
+  if LErrors.HasErrors then
+    raise EOasisDisposeError.Create(LErrors.ToArray);
 end;
 
 procedure TContext.Reload;
@@ -403,28 +500,30 @@ var
   LSnap: TList<TPluginEntry>;
   I: Integer;
   LEntry: TPluginEntry;
-  LFailed: Boolean;
-  LMsgs: TArray<string>;
+  LErrors: TOasisErrorBag;
 begin
+  CheckOwnerThread;
   if FDisposed then
     Exit;
   LSnap := TList<TPluginEntry>.Create;
   try
     for I := 0 to FPlugins.Count - 1 do
+    begin
       LSnap.Add(FPlugins[I]);
-    LFailed := False;
+      { Mark all entries fsUnloading BEFORE disposing fibers so Host cascade
+        checks neither prune FMounted nor re-queue entries being reloaded. }
+      FPlugins.List[I].State := fsUnloading;
+    end;
+    LErrors := Default(TOasisErrorBag);
     { 1. tear down plugin fibers (reverse) - reverses their registered effects }
     for I := LSnap.Count - 1 downto 0 do
-    try
-      LSnap[I].Fiber.Dispose;
-    except
-      on E: Exception do
-      begin
-        LFailed := True;
-        SetLength(LMsgs, Length(LMsgs) + 1);
-        LMsgs[High(LMsgs)] := E.Message;
+      if LSnap[I].Fiber <> nil then
+      try
+        LSnap[I].Fiber.Dispose;
+      except
+        on E: Exception do
+          LErrors.Add(E);
       end;
-    end;
     FPlugins.Clear;
     { 2. tear down context-level effects (this also removes ALL event listeners,
       since On() registered their auto-unsubscribe here) }
@@ -432,14 +531,12 @@ begin
       FContextEffects.Dispose;
     except
       on E: Exception do
-      begin
-        LFailed := True;
-        SetLength(LMsgs, Length(LMsgs) + 1);
-        LMsgs[High(LMsgs)] := E.Message;
-      end;
+        LErrors.Add(E);
     end;
-    { 3. fresh context scope; rewire the bus so new listeners attach here }
+    { 3. fresh context scope; rewire BOTH services and bus so new context-level
+      registrations attach here }
     FContextEffects := TEffectScope.Create;
+    FServices.SetOwnerScope(FContextEffects);
     FEvents.SetOwnerScope(FContextEffects);
     { 4. re-run every plugin's Apply (re-registers effects/listeners/services) }
     for I := 0 to LSnap.Count - 1 do
@@ -447,8 +544,8 @@ begin
       LEntry := LSnap[I];
       MountUnderFreshFiber(LEntry.Name, LEntry.Apply, LEntry.Returned);
     end;
-    if LFailed then
-      raise EOasisDisposeError.Create(LMsgs);
+    if LErrors.HasErrors then
+      raise EOasisDisposeError.Create(LErrors.ToArray);
   finally
     LSnap.Free;
   end;
@@ -456,58 +553,82 @@ end;
 
 function TContext.Reload(const AName: string): Boolean;
 var
-  I: Integer;
+  I, LIdx, LInsertAt: Integer;
   LEntry: TPluginEntry;
 begin
+  CheckOwnerThread;
   Result := False;
   if FDisposed then
     Exit;
   for I := 0 to FPlugins.Count - 1 do
     if SameText(FPlugins[I].Name, AName) then
     begin
+      if FPlugins[I].State = fsUnloading then
+        Exit(False);
       LEntry := FPlugins[I];
-      FPlugins.Delete(I);
-      { Dispose removes this plugin's effects AND its event listeners (they are
-        fiber-owned since Apply ran with the bus owner set to the fiber). A
-        cleanup raising does not stop the remount (fault isolation). A failed
-        entry (Fiber=nil, already rolled back) skips straight to the remount. }
-      if LEntry.Fiber <> nil then
+      if LEntry.Fiber = nil then
       begin
+        LInsertAt := I;
+        FPlugins.Delete(I);
+      end
+      else
+      begin
+        { Dispose removes this plugin's effects AND its event listeners (they are
+          fiber-owned since Apply ran with the bus owner set to the fiber). A
+          cleanup raising does not stop the remount (fault isolation). }
+        FPlugins.List[I].State := fsUnloading;
         try
-          LEntry.Fiber.Dispose;
-        except
-          on EOasisDisposeError do ;
+          try
+            LEntry.Fiber.Dispose;
+          except
+            on EOasisDisposeError do ;
+          end;
+        finally
+          LIdx := FindPluginByFiber(LEntry.Fiber);
+          LInsertAt := LIdx;
+          if LIdx >= 0 then
+            FPlugins.Delete(LIdx);
         end;
       end;
-      MountUnderFreshFiber(LEntry.Name, LEntry.Apply, LEntry.Returned);
+      MountUnderFreshFiber(LEntry.Name, LEntry.Apply, LEntry.Returned, LInsertAt);
       Exit(True);
     end;
 end;
 
 function TContext.Unload(const AName: string): Boolean;
 var
-  I: Integer;
+  I, LIdx: Integer;
   LEntry: TPluginEntry;
 begin
+  CheckOwnerThread;
   Result := False;
   if FDisposed then
     Exit;
   for I := 0 to FPlugins.Count - 1 do
     if SameText(FPlugins[I].Name, AName) then
     begin
+      if FPlugins[I].State = fsUnloading then
+        Exit(False);
       LEntry := FPlugins[I];
-      FPlugins.Delete(I);
-      { Fiber disposal rolls back the plugin's effects + listeners and now also
-        unregisters its fiber-owned services (firing OnServiceRemoved, which the
-        Host uses to deactivate dependents). The entry is dropped, NOT remounted;
-        afterwards PluginState reports fsDisposed. Failed entries (Fiber=nil)
-        have nothing left to dispose. }
-      if LEntry.Fiber <> nil then
+      if LEntry.Fiber = nil then
+        FPlugins.Delete(I)
+      else
       begin
+        { Fiber disposal rolls back the plugin's effects + listeners and now also
+          unregisters its fiber-owned services (firing OnServiceRemoved, which
+          the Host uses to deactivate dependents). Afterwards PluginState reports
+          fsDisposed. }
+        FPlugins.List[I].State := fsUnloading;
         try
-          LEntry.Fiber.Dispose;
-        except
-          on EOasisDisposeError do ;
+          try
+            LEntry.Fiber.Dispose;
+          except
+            on EOasisDisposeError do ;
+          end;
+        finally
+          LIdx := FindPluginByFiber(LEntry.Fiber);
+          if LIdx >= 0 then
+            FPlugins.Delete(LIdx);
         end;
       end;
       Exit(True);
@@ -518,11 +639,18 @@ function TContext.PluginState(const AName: string): TFiberState;
 var
   I: Integer;
 begin
-  { last matching entry wins (Reload re-adds under the same name) }
+  CheckOwnerThread;
+  { last matching entry wins if duplicate plugin names were mounted }
   Result := fsDisposed;
   for I := 0 to FPlugins.Count - 1 do
     if SameText(FPlugins[I].Name, AName) then
       Result := FPlugins[I].State;
 end;
+
+initialization
+
+finalization
+  GEventBusFactory := nil;
+  GPluginActivator := nil;
 
 end.

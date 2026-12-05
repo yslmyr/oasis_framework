@@ -36,7 +36,7 @@ type
     { The event name (flat namespace; convention 'namespace/action'). }
     property Name: TEventKey read FName;
     { Typed subscribe: the handler receives the payload as TPayload. }
-    procedure Subscribe(ABus: IEventBus; AHandler: TProc<TPayload>);
+    function Subscribe(ABus: IEventBus; AHandler: TProc<TPayload>): TDisposer;
     { Typed dispatch: delivers APayload to all typed listeners of this event. }
     procedure Emit(ABus: IEventBus; const APayload: TPayload);
   end;
@@ -50,13 +50,13 @@ begin
   FName := AName;
 end;
 
-procedure TOasisEvent<TPayload>.Subscribe(ABus: IEventBus;
-  AHandler: TProc<TPayload>);
+function TOasisEvent<TPayload>.Subscribe(ABus: IEventBus;
+  AHandler: TProc<TPayload>): TDisposer;
 var
   LName: TEventKey;
 begin
   LName := FName;
-  ABus.OnValue(LName,
+  Result := ABus.OnValue(LName,
     procedure(const AValue: TValue)
     begin
       AHandler(AValue.AsType<TPayload>);

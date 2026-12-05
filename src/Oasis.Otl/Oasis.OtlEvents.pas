@@ -25,7 +25,7 @@
 interface
 
 uses
-  System.SysUtils, System.Generics.Collections,
+  System.SysUtils, System.Classes, System.Generics.Collections,
   OtlParallel,
   Oasis.Types, Oasis.Errors, Oasis.Effects, Oasis.Events, Oasis.Spin,
   Oasis.Context;
@@ -55,10 +55,11 @@ type
   strict private
     FAsyncLock: TOasisSpinLock;
     FAsyncOwner: IEffectScope;
+    FAsyncThreadOwners: TDictionary<TThreadID, IEffectScope>;
     FAsyncListeners: TDictionary<TEventKey, TAsyncListenerArray>;
     FAsyncNextToken: Integer;
     function AppendAsync(const AEvent: TEventKey;
-      const AListener: TAsyncListener): Integer;
+      const AListener: TAsyncListener; out AOwner: IEffectScope): Integer;
     function SnapshotAsync(const AEvent: TEventKey): TAsyncListenerArray;
     function MakeFuture(AHandler: TAsyncEventHandler;
       const AArgs: TArray<TVarRec>): IOmniFuture<string>;
@@ -66,6 +67,7 @@ type
     constructor Create(AOwner: IEffectScope; AParent: IEventBus);
     destructor Destroy; override;
     procedure SetOwnerScope(AScope: IEffectScope); override;
+    procedure SetThreadOwnerScope(AScope: IEffectScope); override;
     function OnAsync(const AEvent: TEventKey; AHandler: TAsyncEventHandler): TDisposer;
     function Parallel(const AEvent: TEventKey; const AArgs: array of const): Integer;
     function SerialAsync(const AEvent: TEventKey; const AArgs: array of const): Integer;
@@ -99,12 +101,14 @@ constructor TAsyncEventBus.Create(AOwner: IEffectScope; AParent: IEventBus);
 begin
   inherited Create(AOwner, AParent);
   FAsyncOwner := AOwner;   // own ref for OnAsync auto-unsubscribe
+  FAsyncThreadOwners := TDictionary<TThreadID, IEffectScope>.Create;
   FAsyncListeners := TDictionary<TEventKey, TAsyncListenerArray>.Create;
   FAsyncNextToken := 1;
 end;
 
 destructor TAsyncEventBus.Destroy;
 begin
+  FAsyncThreadOwners.Free;
   FAsyncListeners.Free;
   inherited Destroy;
 end;
@@ -120,11 +124,30 @@ begin
   end;
 end;
 
+procedure TAsyncEventBus.SetThreadOwnerScope(AScope: IEffectScope);
+var
+  LThreadID: TThreadID;
+begin
+  inherited SetThreadOwnerScope(AScope);
+  LThreadID := TThread.CurrentThread.ThreadID;
+  FAsyncLock.Enter;
+  try
+    if AScope <> nil then
+      FAsyncThreadOwners.AddOrSetValue(LThreadID, AScope)
+    else
+      FAsyncThreadOwners.Remove(LThreadID);
+  finally
+    FAsyncLock.Leave;
+  end;
+end;
+
 function TAsyncEventBus.AppendAsync(const AEvent: TEventKey;
-  const AListener: TAsyncListener): Integer;
+  const AListener: TAsyncListener; out AOwner: IEffectScope): Integer;
 var
   LArr: TAsyncListenerArray;
+  LThreadID: TThreadID;
 begin
+  LThreadID := TThread.CurrentThread.ThreadID;
   FAsyncLock.Enter;
   try
     if not FAsyncListeners.TryGetValue(AEvent, LArr) then
@@ -135,6 +158,8 @@ begin
     LArr[High(LArr)] := AListener;
     LArr[High(LArr)].Token := Result;
     FAsyncListeners.AddOrSetValue(AEvent, LArr);
+    if (FAsyncThreadOwners.Count = 0) or not FAsyncThreadOwners.TryGetValue(LThreadID, AOwner) then
+      AOwner := FAsyncOwner;
   finally
     FAsyncLock.Leave;
   end;
@@ -167,7 +192,7 @@ begin
         AHandler(AArgs);
       except
         on E: Exception do
-          Result := E.Message;
+          Result := E.ClassName + ': ' + E.Message;
       end;
     end);
 end;
@@ -178,16 +203,23 @@ var
   LSelf: IAsyncEventBus;
   LEvent: TEventKey;
   LToken: Integer;
+  LOwner: IEffectScope;
   LListener: TAsyncListener;
+  LUnsub: TDisposer;
 begin
   LSelf := Self;   // refcounted keep-alive (cycle broken by owner scope Dispose)
   LEvent := AEvent;
   LListener.Token := 0;
   LListener.Handler := AHandler;
-  LToken := AppendAsync(AEvent, LListener);
-  if FAsyncOwner <> nil then
-    FAsyncOwner.AddCleanup(procedure begin LSelf.RemoveAsyncListener(LEvent, LToken); end);
-  Result := nil;
+  LToken := AppendAsync(AEvent, LListener, LOwner);
+  LUnsub := procedure
+            begin
+              LSelf.RemoveAsyncListener(LEvent, LToken);
+            end;
+  if LOwner <> nil then
+    Result := LOwner.AddCleanup(LUnsub)
+  else
+    Result := OasisMakeDisposer(LUnsub);
 end;
 
 procedure TAsyncEventBus.RemoveAsyncListener(const AEvent: TEventKey; AToken: Integer);
@@ -227,8 +259,7 @@ var
   LFutures: TList<IOmniFuture<string>>;
   LListener: TAsyncListener;
   LFut: IOmniFuture<string>;
-  LMsgs: TArray<string>;
-  LFailed: Boolean;
+  LErrors: TOasisErrorBag;
   LMsg: string;
 begin
   Result := 0;
@@ -236,27 +267,23 @@ begin
   if LArr = nil then
     Exit;
   LArgs := OasisCopyArgs(AArgs);
+  LErrors := Default(TOasisErrorBag);
   LFutures := TList<IOmniFuture<string>>.Create;
   try
     for LListener in LArr do
       LFutures.Add(MakeFuture(LListener.Handler, LArgs));
-    LFailed := False;
     for LFut in LFutures do
     begin
       LMsg := LFut.Value;   // blocks until this future is done (join)
       if LMsg <> '' then
-      begin
-        LFailed := True;
-        SetLength(LMsgs, Length(LMsgs) + 1);
-        LMsgs[High(LMsgs)] := LMsg;
-      end;
+        LErrors.Add(LMsg);
     end;
     Result := LFutures.Count;
   finally
     LFutures.Free;
   end;
-  if LFailed then
-    raise EOasisEventError.Create(LMsgs);
+  if LErrors.HasErrors then
+    raise EOasisEventError.Create(LErrors.ToArray);
 end;
 
 function TAsyncEventBus.SerialAsync(const AEvent: TEventKey;
@@ -266,8 +293,7 @@ var
   LArgs: TArray<TVarRec>;
   LListener: TAsyncListener;
   LFut: IOmniFuture<string>;
-  LMsgs: TArray<string>;
-  LFailed: Boolean;
+  LErrors: TOasisErrorBag;
   LMsg: string;
 begin
   Result := 0;
@@ -275,21 +301,17 @@ begin
   if LArr = nil then
     Exit;
   LArgs := OasisCopyArgs(AArgs);
-  LFailed := False;
+  LErrors := Default(TOasisErrorBag);
   for LListener in LArr do
   begin
     LFut := MakeFuture(LListener.Handler, LArgs);
     LMsg := LFut.Value;   // await before launching the next (sequential)
     if LMsg <> '' then
-    begin
-      LFailed := True;
-      SetLength(LMsgs, Length(LMsgs) + 1);
-      LMsgs[High(LMsgs)] := LMsg;
-    end;
+      LErrors.Add(LMsg);
     Inc(Result);
   end;
-  if LFailed then
-    raise EOasisEventError.Create(LMsgs);
+  if LErrors.HasErrors then
+    raise EOasisEventError.Create(LErrors.ToArray);
 end;
 
 procedure OasisRegisterAsyncEventBus;

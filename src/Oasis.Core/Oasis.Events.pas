@@ -19,7 +19,7 @@
 interface
 
 uses
-  System.SysUtils, System.Rtti, System.Generics.Collections,
+  System.SysUtils, System.Classes, System.Rtti, System.Generics.Collections,
   Oasis.Types, Oasis.Errors, Oasis.Effects, Oasis.Spin;
 
 type
@@ -63,22 +63,44 @@ type
       Value: TValueHandler;
     end;
     TListenerArray = TArray<TListener>;
-    { heap state so anonymous Next callbacks can capture + mutate it (var
-      parameters and nested procedures cannot be captured: E2555) }
-    TWfState = class
+    { Refcounted waterfall state so an asynchronously-stashed Next callback
+      cannot access a freed object after Waterfall returns. }
+    IWfState = interface
+      function  GetReachedEnd: Boolean;
+      procedure SetReachedEnd(AValue: Boolean);
+      function  GetFinished: Boolean;
+      procedure SetFinished(AValue: Boolean);
+      function  CanContinue: Boolean;
+      property  ReachedEnd: Boolean read GetReachedEnd write SetReachedEnd;
+      property  Finished: Boolean read GetFinished write SetFinished;
+    end;
+    TWfState = class(TInterfacedObject, IWfState)
+    strict private
+      FReachedEnd: Boolean;
+      FFinished: Integer;
+      FOwnerThreadID: TThreadID;
+      function  GetReachedEnd: Boolean;
+      procedure SetReachedEnd(AValue: Boolean);
+      function  GetFinished: Boolean;
+      procedure SetFinished(AValue: Boolean);
     public
-      ReachedEnd: Boolean;
+      constructor Create;
+      function  CanContinue: Boolean;
     end;
   strict private
     FLock: TOasisSpinLock;
     FOwner: IEffectScope;
+    FThreadOwners: TDictionary<TThreadID, IEffectScope>;
     FParent: IEventBus;
     FListeners: TDictionary<TEventKey, TListenerArray>;
     FNextToken: Integer;
     function AppendListener(const AEvent: TEventKey;
-      const AListener: TListener): Integer;
-    procedure WaterfallRun(const AArr: TListenerArray; const AArgs: TArray<TVarRec>;
-      AFrom: Integer; AState: TWfState);
+      const AListener: TListener; out AOwner: IEffectScope): Integer;
+    function Subscribe(const AEvent: TEventKey;
+      const AListener: TListener): TDisposer;
+    function SnapshotListeners(const AEvent: TEventKey): TListenerArray;
+    procedure WaterfallRun(const AEvent: TEventKey; const AArr: TListenerArray;
+      const AArgs: TArray<TVarRec>; AFrom: Integer; const AState: IWfState);
   public
     constructor Create(AOwner: IEffectScope; AParent: IEventBus);
     destructor Destroy; override;
@@ -96,9 +118,60 @@ type
     procedure EmitValue(const AEvent: TEventKey; const AValue: TValue);
     procedure RemoveListener(const AEvent: TEventKey; AToken: Integer);
     procedure SetOwnerScope(AScope: IEffectScope); virtual;
+    procedure SetThreadOwnerScope(AScope: IEffectScope); virtual;
   end;
 
 implementation
+
+uses
+  System.SyncObjs;
+
+function CopyVarRecs(const AArgs: array of const): TArray<TVarRec>;
+var
+  I: Integer;
+begin
+  SetLength(Result, Length(AArgs));
+  for I := 0 to High(AArgs) do
+    Result[I] := AArgs[I];
+end;
+
+{ TEventBus.TWfState }
+
+constructor TEventBus.TWfState.Create;
+begin
+  inherited Create;
+  FOwnerThreadID := TThread.CurrentThread.ThreadID;
+  FFinished := 0;
+end;
+
+function TEventBus.TWfState.GetReachedEnd: Boolean;
+begin
+  Result := FReachedEnd;
+end;
+
+procedure TEventBus.TWfState.SetReachedEnd(AValue: Boolean);
+begin
+  FReachedEnd := AValue;
+end;
+
+function TEventBus.TWfState.GetFinished: Boolean;
+begin
+  Result := TInterlocked.CompareExchange(FFinished, 0, 0) <> 0;
+end;
+
+procedure TEventBus.TWfState.SetFinished(AValue: Boolean);
+begin
+  if AValue then
+    TInterlocked.Exchange(FFinished, 1)
+  else
+    TInterlocked.Exchange(FFinished, 0);
+end;
+
+function TEventBus.TWfState.CanContinue: Boolean;
+begin
+  Result := (TInterlocked.CompareExchange(FFinished, 0, 0) = 0) and
+    (TThread.CurrentThread.ThreadID = FOwnerThreadID);
+end;
 
 { TEventBus }
 
@@ -106,6 +179,7 @@ constructor TEventBus.Create(AOwner: IEffectScope; AParent: IEventBus);
 begin
   inherited Create;
   FOwner := AOwner;
+  FThreadOwners := TDictionary<TThreadID, IEffectScope>.Create;
   FParent := AParent;
   FListeners := TDictionary<TEventKey, TListenerArray>.Create;
   FNextToken := 1;
@@ -113,16 +187,20 @@ end;
 
 destructor TEventBus.Destroy;
 begin
+  FThreadOwners.Free;
   FListeners.Free;
   inherited Destroy;
 end;
 
 function TEventBus.AppendListener(const AEvent: TEventKey;
-  const AListener: TListener): Integer;
+  const AListener: TListener; out AOwner: IEffectScope): Integer;
 var
   LArr: TListenerArray;
+  LThreadID: TThreadID;
 begin
-  { mutation path: rebuild the key's immutable array (copy-on-write) }
+  { mutation path: rebuild the key's immutable array (copy-on-write) and read
+    FOwner under the same spin lock so it never races with SetOwnerScope. }
+  LThreadID := TThread.CurrentThread.ThreadID;
   FLock.Enter;
   try
     if not FListeners.TryGetValue(AEvent, LArr) then
@@ -133,114 +211,92 @@ begin
     LArr[High(LArr)] := AListener;
     LArr[High(LArr)].Token := Result;
     FListeners.AddOrSetValue(AEvent, LArr);
+    if (FThreadOwners.Count = 0) or not FThreadOwners.TryGetValue(LThreadID, AOwner) then
+      AOwner := FOwner;
   finally
     FLock.Leave;
   end;
+end;
+
+function TEventBus.SnapshotListeners(const AEvent: TEventKey): TListenerArray;
+begin
+  FLock.Enter;
+  try
+    if not FListeners.TryGetValue(AEvent, Result) then
+      Result := nil;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function TEventBus.Subscribe(const AEvent: TEventKey;
+  const AListener: TListener): TDisposer;
+var
+  LToken: Integer;
+  LOwner: IEffectScope;
+  LSelf: IEventBus;
+  LEvent: TEventKey;
+  LUnsub: TDisposer;
+begin
+  LToken := AppendListener(AEvent, AListener, LOwner);
+  { Capture the bus as its INTERFACE so the cleanup keeps it alive even if the
+    bus variable is released before the owning scope (bus<->scope cycle is
+    broken by the scope's Dispose). When LOwner=nil, OasisMakeDisposer only
+    fires LUnsub if the caller invokes the returned disposer manually. }
+  LSelf := Self;
+  LEvent := AEvent;
+  LUnsub := procedure
+            begin
+              LSelf.RemoveListener(LEvent, LToken);
+            end;
+  if LOwner <> nil then
+    Result := LOwner.AddCleanup(LUnsub)
+  else
+    Result := OasisMakeDisposer(LUnsub);
 end;
 
 function TEventBus.On(const AEvent: TEventKey;
   AHandler: TEventHandler): TDisposer;
 var
   LListener: TListener;
-  LToken: Integer;
-  LSelf: IEventBus;
 begin
-  LListener.Token := 0;
+  LListener := Default(TListener);
   LListener.Kind := lkEmit;
   LListener.Emit := AHandler;
-  LListener.Waterfall := nil;
-  LToken := AppendListener(AEvent, LListener);
-  if FOwner <> nil then
-  begin
-    { capture the bus as its INTERFACE so the cleanup keeps it alive even if
-      the bus variable is released before the owning scope (interface capture,
-      not the raw class pointer which would use-after-free). The resulting
-      bus<->scope reference cycle is broken by the scope's Dispose - same
-      pattern as OnAsync. }
-    LSelf := Self;
-    FOwner.AddCleanup(
-      procedure
-      begin
-        LSelf.RemoveListener(AEvent, LToken);
-      end);
-  end;
-  Result := nil;
+  Result := Subscribe(AEvent, LListener);
 end;
 
 function TEventBus.OnWaterfall(const AEvent: TEventKey;
   AHandler: TWaterfallHandler): TDisposer;
 var
   LListener: TListener;
-  LToken: Integer;
-  LSelf: IEventBus;
 begin
-  LListener.Token := 0;
+  LListener := Default(TListener);
   LListener.Kind := lkWaterfall;
-  LListener.Emit := nil;
   LListener.Waterfall := AHandler;
-  LToken := AppendListener(AEvent, LListener);
-  if FOwner <> nil then
-  begin
-    LSelf := Self;
-    FOwner.AddCleanup(
-      procedure
-      begin
-        LSelf.RemoveListener(AEvent, LToken);
-      end);
-  end;
-  Result := nil;
+  Result := Subscribe(AEvent, LListener);
 end;
 
 function TEventBus.OnBail(const AEvent: TEventKey;
   AHandler: TBailHandler): TDisposer;
 var
   LListener: TListener;
-  LToken: Integer;
-  LSelf: IEventBus;
 begin
-  LListener.Token := 0;
+  LListener := Default(TListener);
   LListener.Kind := lkBail;
-  LListener.Emit := nil;
-  LListener.Waterfall := nil;
   LListener.Bail := AHandler;
-  LListener.Value := nil;
-  LToken := AppendListener(AEvent, LListener);
-  if FOwner <> nil then
-  begin
-    LSelf := Self;
-    FOwner.AddCleanup(
-      procedure
-      begin
-        LSelf.RemoveListener(AEvent, LToken);
-      end);
-  end;
-  Result := nil;
+  Result := Subscribe(AEvent, LListener);
 end;
 
 function TEventBus.OnValue(const AEvent: TEventKey;
   AHandler: TValueHandler): TDisposer;
 var
   LListener: TListener;
-  LToken: Integer;
-  LSelf: IEventBus;
 begin
-  LListener.Token := 0;
+  LListener := Default(TListener);
   LListener.Kind := lkValue;
-  LListener.Emit := nil;
-  LListener.Waterfall := nil;
-  LListener.Bail := nil;
   LListener.Value := AHandler;
-  LToken := AppendListener(AEvent, LListener);
-  if FOwner <> nil then
-  begin
-    LSelf := Self;
-    FOwner.AddCleanup(
-      procedure
-      begin
-        LSelf.RemoveListener(AEvent, LToken);
-      end);
-  end;
-  Result := nil;
+  Result := Subscribe(AEvent, LListener);
 end;
 
 function TEventBus.Bail(const AEvent: TEventKey;
@@ -250,13 +306,7 @@ var
   LIndex: Integer;
 begin
   Result := TValue.Empty;
-  FLock.Enter;
-  try
-    if not FListeners.TryGetValue(AEvent, LArr) then
-      LArr := nil;
-  finally
-    FLock.Leave;
-  end;
+  LArr := SnapshotListeners(AEvent);
   for LIndex := 0 to High(LArr) do
     if LArr[LIndex].Kind = lkBail then
     begin
@@ -272,33 +322,31 @@ procedure TEventBus.EmitValue(const AEvent: TEventKey; const AValue: TValue);
 var
   LArr: TListenerArray;
   LListener: TListener;
-  LErrors: TArray<string>;
-  LFailed: Boolean;
+  LErrors: TOasisErrorBag;
+  LMsg: string;
 begin
-  FLock.Enter;
-  try
-    if not FListeners.TryGetValue(AEvent, LArr) then
-      LArr := nil;
-  finally
-    FLock.Leave;
-  end;
-  LFailed := False;
+  LArr := SnapshotListeners(AEvent);
+  LErrors := Default(TOasisErrorBag);
   for LListener in LArr do
     if LListener.Kind = lkValue then
     try
       LListener.Value(AValue);
     except
       on E: Exception do
-      begin
-        LFailed := True;
-        SetLength(LErrors, Length(LErrors) + 1);
-        LErrors[High(LErrors)] := E.Message;
-      end;
+        LErrors.Add(E);
     end;
   if FParent <> nil then
+  try
     FParent.EmitValue(AEvent, AValue);
-  if LFailed then
-    raise EOasisEventError.Create(LErrors);
+  except
+    on E: EOasisEventError do
+      for LMsg in E.Messages do
+        LErrors.Add(LMsg);
+    on E: Exception do
+      LErrors.Add(E);
+  end;
+  if LErrors.HasErrors then
+    raise EOasisEventError.Create(LErrors.ToArray);
 end;
 
 procedure TEventBus.RemoveListener(const AEvent: TEventKey; AToken: Integer);
@@ -340,42 +388,55 @@ begin
   end;
 end;
 
+procedure TEventBus.SetThreadOwnerScope(AScope: IEffectScope);
+var
+  LThreadID: TThreadID;
+begin
+  LThreadID := TThread.CurrentThread.ThreadID;
+  FLock.Enter;
+  try
+    if AScope <> nil then
+      FThreadOwners.AddOrSetValue(LThreadID, AScope)
+    else
+      FThreadOwners.Remove(LThreadID);
+  finally
+    FLock.Leave;
+  end;
+end;
+
 procedure TEventBus.Emit(const AEvent: TEventKey; const AArgs: array of const);
 var
   LArr: TListenerArray;
   LListener: TListener;
-  LErrors: TArray<string>;
-  LFailed: Boolean;
+  LErrors: TOasisErrorBag;
+  LMsg: string;
 begin
   { hot path: copy the array reference out (refcount-bumped dynarray), then
     iterate lock-free }
-  FLock.Enter;
-  try
-    if not FListeners.TryGetValue(AEvent, LArr) then
-      LArr := nil;
-  finally
-    FLock.Leave;
-  end;
-
-  LFailed := False;
+  LArr := SnapshotListeners(AEvent);
+  LErrors := Default(TOasisErrorBag);
   for LListener in LArr do
     if LListener.Kind = lkEmit then
     try
       LListener.Emit(AArgs);
     except
       on E: Exception do
-      begin
-        LFailed := True;
-        SetLength(LErrors, Length(LErrors) + 1);
-        LErrors[High(LErrors)] := E.Message;
-      end;
+        LErrors.Add(E);
     end;
 
   if FParent <> nil then
+  try
     FParent.Emit(AEvent, AArgs);
+  except
+    on E: EOasisEventError do
+      for LMsg in E.Messages do
+        LErrors.Add(LMsg);
+    on E: Exception do
+      LErrors.Add(E);
+  end;
 
-  if LFailed then
-    raise EOasisEventError.Create(LErrors);
+  if LErrors.HasErrors then
+    raise EOasisEventError.Create(LErrors.ToArray);
 end;
 
 procedure TEventBus.Serial(const AEvent: TEventKey; const AArgs: array of const);
@@ -388,38 +449,33 @@ function TEventBus.Waterfall(const AEvent: TEventKey;
   const AArgs: array of const): Boolean;
 var
   LArr: TListenerArray;
-  LArgs: TArray<TVarRec>;
-  I: Integer;
-  LState: TWfState;
+  LState: IWfState;
 begin
-  FLock.Enter;
-  try
-    if not FListeners.TryGetValue(AEvent, LArr) then
-      LArr := nil;
-  finally
-    FLock.Leave;
-  end;
-  { open arrays cannot be captured by anonymous methods - copy once into a
-    dynarray (an 'array of const' parameter accepts it directly) }
-  SetLength(LArgs, Length(AArgs));
-  for I := 0 to High(AArgs) do
-    LArgs[I] := AArgs[I];
+  LArr := SnapshotListeners(AEvent);
   LState := TWfState.Create;
+  LState.ReachedEnd := False;
+  LState.Finished := False;
   try
-    LState.ReachedEnd := False;
-    if LArr <> nil then
-      WaterfallRun(LArr, LArgs, 0, LState);
-    Result := LState.ReachedEnd;
+    try
+      WaterfallRun(AEvent, LArr, CopyVarRecs(AArgs), 0, LState);
+      Result := LState.ReachedEnd;
+    except
+      on E: EOasisEventError do
+        raise;
+      on E: Exception do
+        raise EOasisEventError.Create([E.ClassName + ': ' + E.Message]);
+    end;
   finally
-    LState.Free;
+    LState.Finished := True;
   end;
 end;
 
-procedure TEventBus.WaterfallRun(const AArr: TListenerArray;
-  const AArgs: TArray<TVarRec>; AFrom: Integer; AState: TWfState);
+procedure TEventBus.WaterfallRun(const AEvent: TEventKey;
+  const AArr: TListenerArray; const AArgs: TArray<TVarRec>; AFrom: Integer;
+  const AState: IWfState);
 var
-  I: Integer;
-  LCalledNext: Boolean;
+  I, LNextIdx: Integer;
+  LCalledNext: Integer;
   LNext: TWaterfallNext;
   LListener: TListener;
 begin
@@ -431,13 +487,14 @@ begin
     LListener := AArr[I];
     if LListener.Kind = lkWaterfall then
     begin
-      LCalledNext := False;
+      LNextIdx := I + 1;
+      LCalledNext := 0;
       LNext := procedure(const ANextArgs: array of const)
                begin
-                 if LCalledNext then
+                 if (not AState.CanContinue) or
+                    (TInterlocked.CompareExchange(LCalledNext, 1, 0) <> 0) then
                    Exit;
-                 LCalledNext := True;
-                 WaterfallRun(AArr, AArgs, I + 1, AState);
+                 WaterfallRun(AEvent, AArr, CopyVarRecs(ANextArgs), LNextIdx, AState);
                end;
       LListener.Waterfall(AArgs, LNext);
       { Whether the handler delegated (Next recursed into the rest of the
@@ -448,7 +505,10 @@ begin
     end;
     Inc(I);
   end;
-  AState.ReachedEnd := True;
+  if FParent <> nil then
+    AState.ReachedEnd := FParent.Waterfall(AEvent, AArgs)
+  else
+    AState.ReachedEnd := True;
 end;
 
 end.

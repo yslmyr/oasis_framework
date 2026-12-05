@@ -11,12 +11,15 @@
   PERFORMANCE DESIGN (perf pass, see spec §19): the registry is read-mostly
   (every Get/Inject resolution) and write-rare (mount-time), so reads take the
   lightweight multi-reader spin lock and may run CONCURRENTLY; only
-  Register/Unregister/handler setters take the write side. }
+  Register/Unregister/handler setters take the write side.
 
+  THREAD MODEL: concurrent Register/Unregister/Get/Resolve/Has calls are
+  thread-safe; TContext drives per-thread fiber ownership during Apply via
+  SetThreadOwnerScope so background threads do not misattribute cleanups. }
 interface
 
 uses
-  System.SysUtils, System.Generics.Collections,
+  System.SysUtils, System.Classes, System.Generics.Collections,
   Oasis.Types, Oasis.Errors, Oasis.Effects, Oasis.Spin;
 
 type
@@ -66,6 +69,7 @@ type
     FOnServiceAdded: TServiceAddedEvent;
     FOnServiceRemoved: TServiceRemovedEvent;
     FOwner: IEffectScope;
+    FThreadOwners: TDictionary<TThreadID, IEffectScope>;
     FNextToken: UInt64;
     procedure RegisterEntry(AKind: TServiceKind; const AGUID: TGUID;
       const AInstance: IInterface; AFactory: TFunc<IInterface>);
@@ -83,6 +87,7 @@ type
     procedure SetOnServiceAdded(AHandler: TServiceAddedEvent);
     procedure SetOnServiceRemoved(AHandler: TServiceRemovedEvent);
     procedure SetOwnerScope(AScope: IEffectScope);
+    procedure SetThreadOwnerScope(AScope: IEffectScope);
   end;
 
 implementation
@@ -91,27 +96,37 @@ const
   CMaxBuildDepth = 16;
 
 type
+  TBuildFrame = record
+    Registry: Pointer;
+    Guid: TGUID;
+  end;
+
   { Per-thread build guard: leak-free (record threadvar, no heap). A lazy
-    factory resolving its own GUID re-enters and hits the circular check. }
+    factory resolving its own GUID on the SAME registry re-enters and hits
+    the circular check; a child registry decorating a parent's same GUID has a
+    distinct Registry pointer and is allowed. }
   TBuildStack = record
     Depth: Integer;
-    Guids: array[0..CMaxBuildDepth - 1] of TGUID;
+    Frames: array[0..CMaxBuildDepth - 1] of TBuildFrame;
   end;
 
 threadvar
   FBuildStack: TBuildStack;
 
-function BuildGuarded(const AGUID: TGUID; AFactory: TFunc<IInterface>): IInterface;
+function BuildGuarded(ARegistry: Pointer; const AGUID: TGUID;
+  AFactory: TFunc<IInterface>): IInterface;
 var
   I: Integer;
 begin
   for I := 0 to FBuildStack.Depth - 1 do
-    if IsEqualGUID(FBuildStack.Guids[I], AGUID) then
+    if (FBuildStack.Frames[I].Registry = ARegistry) and
+       IsEqualGUID(FBuildStack.Frames[I].Guid, AGUID) then
       raise EOasisServiceFactoryError.CreateFmt(
         'Circular lazy factory build: %s', [GUIDToString(AGUID)]);
   if FBuildStack.Depth >= CMaxBuildDepth then
     raise EOasisServiceFactoryError.Create('Lazy factory build recursion too deep');
-  FBuildStack.Guids[FBuildStack.Depth] := AGUID;
+  FBuildStack.Frames[FBuildStack.Depth].Registry := ARegistry;
+  FBuildStack.Frames[FBuildStack.Depth].Guid := AGUID;
   Inc(FBuildStack.Depth);
   try
     Result := AFactory();   { NEVER called under the registry lock }
@@ -137,6 +152,7 @@ constructor TServiceRegistry.Create(AParent: IServiceRegistry);
 begin
   inherited Create;
   FMap := TDictionary<TGUID, TServiceEntry>.Create;
+  FThreadOwners := TDictionary<TThreadID, IEffectScope>.Create;
   FParent := AParent;
   FNextToken := 0;
 end;
@@ -145,6 +161,7 @@ destructor TServiceRegistry.Destroy;
 begin
   { Just drop the map. Do NOT fire removal hooks here: teardown re-entrancy is
     handled by the owner scopes (fiber disposals already ran their cleanups). }
+  FThreadOwners.Free;
   FMap.Free;
   inherited Destroy;
 end;
@@ -157,28 +174,33 @@ var
   LOwner: IEffectScope;
   LReg: TServiceRegistry;
   LEntry: TServiceEntry;
+  LGuid: TGUID;
+  LToken: UInt64;
+  LThreadID: TThreadID;
 begin
+  LThreadID := TThread.CurrentThread.ThreadID;
   FLock.EnterWrite;
   try
     Inc(FNextToken);
     LEntry := TServiceEntry.Make(AKind, FNextToken, AInstance, AFactory);
     FMap.AddOrSetValue(AGUID, LEntry);
     LAdded := FOnServiceAdded;
-    LOwner := FOwner;
+    if (FThreadOwners.Count = 0) or not FThreadOwners.TryGetValue(LThreadID, LOwner) then
+      LOwner := FOwner;
   finally
     FLock.LeaveWrite;
   end;
   if LOwner <> nil then
   begin
-    { capture the CLASS ref (never IServiceRegistry - refcount cycle) and the
-      entry's token so a newer overwrite is not removed by an older cleanup }
+    { Capture ONLY Self/GUID/token (never IServiceRegistry - refcount cycle,
+      and never LEntry so FMap remains the sole owner of Instance/Factory). }
     LReg := Self;
+    LGuid := AGUID;
+    LToken := LEntry.Token;
     LOwner.AddCleanup(
       procedure
       begin
-        LReg.RemoveEntryIfToken(AGUID, LEntry.Token);
-        LEntry.Instance := nil;   { release captured memo/instance }
-        LEntry.Factory := nil;    { release captured factory closure }
+        LReg.RemoveEntryIfToken(LGuid, LToken);
       end);
   end;
   if Assigned(LAdded) then
@@ -284,7 +306,7 @@ begin
     Exit(FParent.Resolve(AGUID, AInstance));
   end;
   { factory entries: build WITHOUT holding the lock; thread-local circular guard }
-  LBuilt := BuildGuarded(AGUID, LEntry.Factory);
+  LBuilt := BuildGuarded(Self, AGUID, LEntry.Factory);
   { a factory returning nil would memoize "no progress" (rebuilding on every
     resolve) and hand callers a True/nil pair - treat it as the error it is }
   if LBuilt = nil then
@@ -359,6 +381,22 @@ begin
   FLock.EnterWrite;
   try
     FOwner := AScope;
+  finally
+    FLock.LeaveWrite;
+  end;
+end;
+
+procedure TServiceRegistry.SetThreadOwnerScope(AScope: IEffectScope);
+var
+  LThreadID: TThreadID;
+begin
+  LThreadID := TThread.CurrentThread.ThreadID;
+  FLock.EnterWrite;
+  try
+    if AScope <> nil then
+      FThreadOwners.AddOrSetValue(LThreadID, AScope)
+    else
+      FThreadOwners.Remove(LThreadID);
   finally
     FLock.LeaveWrite;
   end;

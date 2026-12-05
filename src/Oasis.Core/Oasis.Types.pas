@@ -46,10 +46,10 @@ type
     carried as TValue internally; the generic wrapper in Oasis.TypedEvents
     converts to/from TPayload at the API boundary. }
   TValueHandler = reference to procedure(const AValue: TValue);
-
-  { Cordis truthiness: non-empty and not false / nil. }
+  { Delphi/Oasis truthiness (spec §20 #1): TValue.Empty, False, nil object, and
+    nil interface are falsy; 0 and '' are intentionally truthy under Delphi
+    semantics (unlike JS). }
 function OasisIsTruthy(const AValue: TValue): Boolean;
-
 implementation
 
 function OasisIsTruthy(const AValue: TValue): Boolean;

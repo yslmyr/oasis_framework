@@ -44,8 +44,8 @@ procedure TOasisPlugin.AddInject(const AGUID: TGUID);
 begin
   SetLength(FInject, Length(FInject) + 1);
   FInject[High(FInject)] := AGUID;
+  FInjectComputed := False;
 end;
-
 function TOasisPlugin.PluginName: string;
 begin
   Result := FName;

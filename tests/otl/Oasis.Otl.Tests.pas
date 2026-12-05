@@ -27,6 +27,12 @@ type
 
     [Test]
     procedure Context_Uses_AsyncEventBus_When_Registered;
+
+    [Test]
+    procedure OnAsync_Returns_Working_Idempotent_Disposer;
+
+    [Test]
+    procedure OnAsync_Without_Scope_Returns_Working_Idempotent_Disposer;
   end;
 
 implementation
@@ -166,6 +172,69 @@ begin
     end;
   finally
     TContext.SetEventBusFactory(nil);   { restore default so other tests are unaffected }
+  end;
+end;
+
+procedure TOtlEventsTests.OnAsync_Returns_Working_Idempotent_Disposer;
+var
+  LScope: IEffectScope;
+  LBus: IAsyncEventBus;
+  LLock: TCriticalSection;
+  LCount: Integer;
+  LDisposer: TDisposer;
+begin
+  LCount := 0;
+  LLock := TCriticalSection.Create;
+  try
+    LScope := TEffectScope.Create;
+    LBus := TAsyncEventBus.Create(LScope, nil);
+    LDisposer := LBus.OnAsync('e',
+      procedure(const A: array of const)
+      begin
+        LLock.Enter;
+        Inc(LCount);
+        LLock.Leave;
+      end);
+    Assert.IsTrue(Assigned(LDisposer));
+    Assert.AreEqual(1, LBus.Parallel('e', []));
+    Assert.AreEqual(1, LCount);
+    LDisposer();
+    LDisposer();
+    Assert.AreEqual(0, LBus.Parallel('e', []));
+    Assert.AreEqual(1, LCount);
+    LScope.Dispose;
+  finally
+    LLock.Free;
+  end;
+end;
+
+procedure TOtlEventsTests.OnAsync_Without_Scope_Returns_Working_Idempotent_Disposer;
+var
+  LBus: IAsyncEventBus;
+  LLock: TCriticalSection;
+  LCount: Integer;
+  LDisposer: TDisposer;
+begin
+  LCount := 0;
+  LLock := TCriticalSection.Create;
+  try
+    LBus := TAsyncEventBus.Create(nil, nil);
+    LDisposer := LBus.OnAsync('e',
+      procedure(const A: array of const)
+      begin
+        LLock.Enter;
+        Inc(LCount);
+        LLock.Leave;
+      end);
+    Assert.IsTrue(Assigned(LDisposer));
+    Assert.AreEqual(1, LBus.Parallel('e', []));
+    Assert.AreEqual(1, LCount);
+    LDisposer();
+    LDisposer();
+    Assert.AreEqual(0, LBus.Parallel('e', []));
+    Assert.AreEqual(1, LCount);
+  finally
+    LLock.Free;
   end;
 end;
 

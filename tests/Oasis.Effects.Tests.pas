@@ -3,7 +3,8 @@
 interface
 
 uses
-  DUnitX.TestFramework, System.SysUtils, System.Generics.Collections,
+  DUnitX.TestFramework, System.SysUtils, System.Classes, System.SyncObjs,
+  System.Generics.Collections,
   Oasis.Types, Oasis.Errors, Oasis.Effects;
 
 type
@@ -21,10 +22,25 @@ type
 
     [Test]
     procedure Manual_Dispose_Removes_And_Runs_Once;
+
+    [Test]
+    procedure Disposer_Called_After_Scope_Dispose_And_Release_Is_Safe;
+
+    [Test]
+    procedure AddCleanup_On_Disposed_Scope_Runs_Outside_Lock_No_Deadlock;
+
+    [Test]
+    procedure Long_Lived_Scope_Compacts_Claimed_Entries_Bounded;
   end;
 
 implementation
 
+type
+  TFakeLayout = class
+  public
+    P: Pointer;
+    Flag: Boolean;
+  end;
 procedure TEffectsTests.Dispose_Runs_Cleanups_In_Reverse_Registration_Order;
 var
   LScope: IEffectScope;
@@ -95,6 +111,153 @@ begin
   Assert.AreEqual(1, LCount);
 end;
 
+procedure TEffectsTests.Disposer_Called_After_Scope_Dispose_And_Release_Is_Safe;
+var
+  LScope: IEffectScope;
+  LCount, I, LSize: Integer;
+  LDisposer, LDisposer2: TDisposer;
+  LFakes: array[0..63] of TFakeLayout;
+  LRaw: array[0..31] of Pointer;
+begin
+  LCount := 0;
+  LScope := TEffectScope.Create;
+  LDisposer := LScope.AddCleanup(procedure begin Inc(LCount); end);
+  LDisposer2 := LScope.AddCleanup(procedure begin Inc(LCount); end);
+  LScope.Dispose;
+  LScope := nil;
+
+  for I := 0 to High(LFakes) do
+  begin
+    LFakes[I] := TFakeLayout.Create;
+    LFakes[I].Flag := False;
+  end;
+  for I := 0 to High(LRaw) do
+  begin
+    LSize := 16 + I * 4;
+    GetMem(LRaw[I], LSize);
+    FillChar(LRaw[I]^, LSize, $AA);
+  end;
+  try
+    LDisposer();
+    LDisposer();
+    LDisposer2();
+    LDisposer2();
+    Assert.AreEqual(2, LCount);
+    for I := 0 to High(LFakes) do
+      Assert.IsFalse(LFakes[I].Flag, 'stale disposer must not corrupt reused memory');
+  finally
+    for I := 0 to High(LRaw) do
+      FreeMem(LRaw[I]);
+    for I := 0 to High(LFakes) do
+      LFakes[I].Free;
+  end;
+  LDisposer := nil;
+  LDisposer2 := nil;
+end;
+
+procedure TEffectsTests.AddCleanup_On_Disposed_Scope_Runs_Outside_Lock_No_Deadlock;
+var
+  LScope: IEffectScope;
+  LCount: Integer;
+  LDone: TEvent;
+  LThread: TThread;
+begin
+  LCount := 0;
+  LScope := TEffectScope.Create;
+  LScope.Dispose;
+
+  LDone := TEvent.Create(nil, True, False, '');
+  LThread := TThread.CreateAnonymousThread(
+    procedure
+    begin
+      LScope.AddCleanup(
+        procedure
+        begin
+          Inc(LCount);
+          LScope.AddCleanup(procedure begin Inc(LCount); end);
+        end);
+      LDone.SetEvent;
+    end);
+  LThread.FreeOnTerminate := False;
+  try
+    LThread.Start;
+    Assert.AreEqual(Ord(wrSignaled), Ord(LDone.WaitFor(3000)),
+      're-entering AddCleanup from a disposed-scope cleanup must not deadlock');
+    while not LThread.Finished do
+      TThread.Sleep(5);
+  finally
+    LThread.Free;
+    LDone.Free;
+  end;
+  Assert.AreEqual(2, LCount);
+
+  Assert.WillRaise(
+    procedure
+    begin
+      LScope.AddCleanup(procedure begin raise Exception.Create('disp-err'); end);
+    end,
+    Exception);
+end;
+
+function MakeOrderAppendDisposer(AOrder: TList<Integer>;
+  AValue: Integer): TDisposer;
+begin
+  Result := procedure begin AOrder.Add(AValue); end;
+end;
+
+function MakeCountDisposer(ACount: PInteger): TDisposer;
+begin
+  Result := procedure begin Inc(ACount^); end;
+end;
+
+procedure TEffectsTests.Long_Lived_Scope_Compacts_Claimed_Entries_Bounded;
+var
+  LScopeObj: TEffectScope;
+  LScope: IEffectScope;
+  LOrder: TList<Integer>;
+  LDisp, LPrevDisp: TDisposer;
+  I, LClaimedRuns: Integer;
+begin
+  LClaimedRuns := 0;
+  LOrder := TList<Integer>.Create;
+  try
+    LScopeObj := TEffectScope.Create;
+    LScope := LScopeObj;
+    LPrevDisp := nil;
+    for I := 1 to 1000 do
+    begin
+      if (I mod 200) = 1 then
+        LScope.AddCleanup(MakeOrderAppendDisposer(LOrder, (I div 200) + 1));
+      LDisp := LScope.AddCleanup(MakeCountDisposer(@LClaimedRuns));
+      LDisp();
+    end;
+    for I := 1 to 1000 do
+    begin
+      LDisp := LScope.AddCleanup(MakeCountDisposer(@LClaimedRuns));
+      if Assigned(LPrevDisp) then
+        LPrevDisp();
+      LPrevDisp := LDisp;
+    end;
+    if Assigned(LPrevDisp) then
+      LPrevDisp();
+    LDisp := nil;
+    LPrevDisp := nil;
+
+    Assert.AreEqual(2000, LClaimedRuns);
+    Assert.IsTrue(LScopeObj.EntryCount <= 65,
+      'claimed entries must compact so long-lived scopes stay bounded');
+    LScope.Dispose;
+    Assert.AreEqual(2000, LClaimedRuns);
+    Assert.AreEqual(5, LOrder.Count);
+    Assert.AreEqual(5, LOrder[0]);
+    Assert.AreEqual(4, LOrder[1]);
+    Assert.AreEqual(3, LOrder[2]);
+    Assert.AreEqual(2, LOrder[3]);
+    Assert.AreEqual(1, LOrder[4]);
+  finally
+    LOrder.Free;
+  end;
+end;
 initialization
   TDUnitX.RegisterTestFixture(TEffectsTests);
 

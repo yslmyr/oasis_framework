@@ -28,40 +28,93 @@ type
 
   TEffectScope = class(TInterfacedObject, IEffectScope)
   private type
-    { Each pushed cleanup is wrapped so manual early-dispose and Dispose never
-      double-run it. Claim() atomically marks the entry as taken. }
-    TEntry = class
-    public
-      Cleanup: TDisposer;
-      Done: Boolean;
-      constructor Create(ACleanup: TDisposer);
+    { Refcounted, atomically-claimed cleanup slot so a returned TDisposer can
+      outlive scope teardown safely without dangling pointers. }
+    IEffectEntry = interface
+      function TryClaim(out ACleanup: TDisposer): Boolean;
+      function IsClaimed: Boolean;
     end;
   strict private
     FLock: TOasisSpinLock;
-    FStack: TStack<TEntry>;
+    FEntries: TList<IEffectEntry>;
+    FCompactThreshold: Integer;
     FDisposed: Boolean;
-    function Claim(AEntry: TEntry): Boolean;
-    procedure PushEntry(AEntry: TEntry);
-    function TryPop(out AEntry: TEntry): Boolean;
+    procedure CompactLocked;
+    procedure PushEntry(const AEntry: IEffectEntry);
+    function TryPop(out AEntry: IEffectEntry): Boolean;
   public
     constructor Create;
     destructor Destroy; override;
     function IsActive: Boolean;
+    function EntryCount: Integer;
     function Add(AEffect: TEffectFn): TDisposer;
     function AddCleanup(ACleanup: TDisposer): TDisposer;
     procedure AddDisposable(AObj: IInterface);
     procedure Dispose;
   end;
 
+{ Wrap an arbitrary cleanup closure into a thread-safe, idempotent TDisposer. }
+function OasisMakeDisposer(ACleanup: TDisposer): TDisposer;
+
 implementation
 
-{ TEffectScope.TEntry }
+uses
+  System.SyncObjs;
 
-constructor TEffectScope.TEntry.Create(ACleanup: TDisposer);
+type
+  TEffectEntry = class(TInterfacedObject, TEffectScope.IEffectEntry)
+  strict private
+    FClaimed: Integer;
+    FCleanup: TDisposer;
+  public
+    constructor Create(ACleanup: TDisposer);
+    function TryClaim(out ACleanup: TDisposer): Boolean;
+    function IsClaimed: Boolean;
+  end;
+
+function MakeEntryDisposer(const AEntry: TEffectScope.IEffectEntry): TDisposer;
+begin
+  { Standalone factory so the closure captures ONLY AEntry (not TEffectScope). }
+  Result := procedure
+            var
+              LCleanup: TDisposer;
+            begin
+              if AEntry.TryClaim(LCleanup) and Assigned(LCleanup) then
+                LCleanup();
+            end;
+end;
+
+function OasisMakeDisposer(ACleanup: TDisposer): TDisposer;
+begin
+  Result := MakeEntryDisposer(TEffectEntry.Create(ACleanup));
+end;
+
+{ TEffectEntry }
+
+constructor TEffectEntry.Create(ACleanup: TDisposer);
 begin
   inherited Create;
-  Cleanup := ACleanup;
-  Done := False;
+  FCleanup := ACleanup;
+  FClaimed := 0;
+end;
+
+function TEffectEntry.TryClaim(out ACleanup: TDisposer): Boolean;
+begin
+  { 0 = live, 1 = claiming (FCleanup still clearing), 2 = claimed and cleared }
+  Result := TInterlocked.CompareExchange(FClaimed, 1, 0) = 0;
+  if Result then
+  begin
+    ACleanup := FCleanup;
+    FCleanup := nil;   { drop captured references immediately on claim }
+    TInterlocked.Exchange(FClaimed, 2);
+  end
+  else
+    ACleanup := nil;
+end;
+
+function TEffectEntry.IsClaimed: Boolean;
+begin
+  Result := TInterlocked.CompareExchange(FClaimed, 0, 0) = 2;
 end;
 
 { TEffectScope }
@@ -69,59 +122,95 @@ end;
 constructor TEffectScope.Create;
 begin
   inherited Create;
-  FStack := TStack<TEntry>.Create;
+  FEntries := TList<IEffectEntry>.Create;
+  FCompactThreshold := 64;
 end;
 
 destructor TEffectScope.Destroy;
 begin
   Dispose;
-  FStack.Free;
+  FEntries.Free;
   inherited Destroy;
 end;
 
 function TEffectScope.IsActive: Boolean;
 begin
-  Result := not FDisposed;
+  FLock.Enter;
+  try
+    Result := not FDisposed;
+  finally
+    FLock.Leave;
+  end;
 end;
 
-procedure TEffectScope.PushEntry(AEntry: TEntry);
+function TEffectScope.EntryCount: Integer;
 begin
+  FLock.Enter;
+  try
+    Result := FEntries.Count;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+procedure TEffectScope.CompactLocked;
+var
+  LRead, LWrite: Integer;
+begin
+  LWrite := 0;
+  for LRead := 0 to FEntries.Count - 1 do
+    if not FEntries[LRead].IsClaimed then
+    begin
+      if LWrite <> LRead then
+        FEntries[LWrite] := FEntries[LRead];
+      Inc(LWrite);
+    end;
+  if LWrite < FEntries.Count then
+    FEntries.DeleteRange(LWrite, FEntries.Count - LWrite);
+  if FEntries.Count * 2 > 64 then
+    FCompactThreshold := FEntries.Count * 2
+  else
+    FCompactThreshold := 64;
+end;
+
+procedure TEffectScope.PushEntry(const AEntry: IEffectEntry);
+var
+  LRunNow: Boolean;
+  LCleanup: TDisposer;
+begin
+  LRunNow := False;
   FLock.Enter;
   try
     if FDisposed then
+      LRunNow := True
+    else
     begin
-      { already torn down: run immediately and drop, never retain }
-      if Assigned(AEntry.Cleanup) then
-        AEntry.Cleanup();
-      AEntry.Free;
-      Exit;
+      while (FEntries.Count > 0) and FEntries[FEntries.Count - 1].IsClaimed do
+        FEntries.Delete(FEntries.Count - 1);
+      if FEntries.Count >= FCompactThreshold then
+        CompactLocked;
+      FEntries.Add(AEntry);
     end;
-    FStack.Push(AEntry);
   finally
     FLock.Leave;
   end;
+  if LRunNow and AEntry.TryClaim(LCleanup) and Assigned(LCleanup) then
+    LCleanup();   { already torn down: run OUTSIDE the spin lock }
 end;
 
-function TEffectScope.Claim(AEntry: TEntry): Boolean;
+function TEffectScope.TryPop(out AEntry: IEffectEntry): Boolean;
+var
+  LLast: Integer;
 begin
   FLock.Enter;
   try
-    if AEntry.Done then
-      Exit(False);
-    AEntry.Done := True;
-    Result := True;
-  finally
-    FLock.Leave;
-  end;
-end;
-
-function TEffectScope.TryPop(out AEntry: TEntry): Boolean;
-begin
-  FLock.Enter;
-  try
-    Result := FStack.Count > 0;
+    LLast := FEntries.Count - 1;
+    Result := LLast >= 0;
     if Result then
-      AEntry := FStack.Pop;
+    begin
+      AEntry := FEntries[LLast];
+      FEntries.Delete(LLast);
+    end;
   finally
     FLock.Leave;
   end;
@@ -140,15 +229,11 @@ end;
 
 function TEffectScope.AddCleanup(ACleanup: TDisposer): TDisposer;
 var
-  LEntry: TEntry;
+  LEntry: IEffectEntry;
 begin
-  LEntry := TEntry.Create(ACleanup);
+  LEntry := TEffectEntry.Create(ACleanup);
   PushEntry(LEntry);
-  Result := procedure
-            begin
-              if Claim(LEntry) and Assigned(LEntry.Cleanup) then
-                LEntry.Cleanup();
-            end;
+  Result := MakeEntryDisposer(LEntry);
 end;
 
 procedure TEffectScope.AddDisposable(AObj: IInterface);
@@ -158,9 +243,9 @@ end;
 
 procedure TEffectScope.Dispose;
 var
-  LErrors: TArray<string>;
-  LFailed: Boolean;
-  LEntry: TEntry;
+  LErrors: TOasisErrorBag;
+  LEntry: IEffectEntry;
+  LCleanup: TDisposer;
 begin
   FLock.Enter;
   try
@@ -171,26 +256,18 @@ begin
     FLock.Leave;
   end;
 
-  LFailed := False;
+  LErrors := Default(TOasisErrorBag);
   while TryPop(LEntry) do
   try
-    try
-      if Claim(LEntry) and Assigned(LEntry.Cleanup) then
-        LEntry.Cleanup();   { runs WITHOUT the lock held }
-    finally
-      LEntry.Free;
-    end;
+    if LEntry.TryClaim(LCleanup) and Assigned(LCleanup) then
+      LCleanup();   { runs WITHOUT the lock held }
   except
     on E: Exception do
-    begin
-      LFailed := True;
-      SetLength(LErrors, Length(LErrors) + 1);
-      LErrors[High(LErrors)] := E.Message;
-    end;
+      LErrors.Add(E);
   end;
 
-  if LFailed then
-    raise EOasisDisposeError.Create(LErrors);
+  if LErrors.HasErrors then
+    raise EOasisDisposeError.Create(LErrors.ToArray);
 end;
 
 end.
