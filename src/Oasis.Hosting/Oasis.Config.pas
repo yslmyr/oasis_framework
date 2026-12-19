@@ -34,7 +34,7 @@ interface
 
 uses
   System.SysUtils, System.Generics.Collections,
-  Oasis.Context, Oasis.Plugin;
+  Oasis.Errors, Oasis.Context, Oasis.Plugin;
 
 type
   IOasisConfig = interface
@@ -50,7 +50,7 @@ type
     function  Float(const APluginName, AKey: string; ADefault: Double): Double;
   end;
 
-  EOasisConfigError = class(Exception);
+  EOasisConfigError = class(EOasisError);
 
   { Config provider plugin. Mount it like any plugin BEFORE the consumers; its
     IOasisConfig service then satisfies their Inject. }
@@ -60,8 +60,10 @@ type
     FEnv: string;
   public
     { AEnv = '' loads the base layer only; a non-empty AEnv merges that env
-      layer ON TOP (see the override semantics above). }
-    constructor Create(const APath: string; const AEnv: string = '');
+      layer ON TOP (see the override semantics above). AName customizes the
+      plugin name (defaults to 'json-config' when omitted or empty). }
+    constructor Create(const APath: string; const AEnv: string = '';
+      const AName: string = 'json-config');
     procedure Apply(const Ctx: IContext); override;
   end;
 
@@ -177,15 +179,19 @@ end;
 
 { TJsonConfigPlugin }
 
-constructor TJsonConfigPlugin.Create(const APath, AEnv: string);
+constructor TJsonConfigPlugin.Create(const APath, AEnv, AName: string);
 begin
-  inherited Create('json-config');
+  if AName <> '' then
+    inherited Create(AName)
+  else
+    inherited Create('json-config');
   FPath := APath;
   FEnv := AEnv;
 end;
 
 procedure TJsonConfigPlugin.Apply(const Ctx: IContext);
 var
+  LVal: TJSONValue;
   LRoot, LEnvSection: TJSONObject;
   LEnvMapVal, LEnvVal: TJSONValue;
   LImpl: TConfigImpl;
@@ -234,6 +240,8 @@ var
         for J := 0 to LCfgSub.Count - 1 do
         begin
           LCfgPair := LCfgSub.Pairs[J];
+          if LCfgPair.JsonValue is TJSONNull then
+            Continue;
           if (LCfgPair.JsonValue is TJSONObject) or (LCfgPair.JsonValue is TJSONArray) then
             LValText := LCfgPair.JsonValue.ToJSON
           else
@@ -247,16 +255,17 @@ var
 begin
   if not TFile.Exists(FPath) then
     raise EOasisConfigError.CreateFmt('Config file not found: %s', [FPath]);
-  LRoot := nil;
+  LVal := nil;
   try
     try
-      LRoot := TJSONObject.ParseJsonValue(TFile.ReadAllText(FPath)) as TJSONObject;
+      LVal := TJSONObject.ParseJsonValue(TFile.ReadAllText(FPath, TEncoding.UTF8));
     except
       on E: Exception do
         raise EOasisConfigError.CreateFmt('Config file cannot be read: %s (%s)', [FPath, E.Message]);
     end;
-    if LRoot = nil then
+    if not (LVal is TJSONObject) then
       raise EOasisConfigError.CreateFmt('Config file is not a JSON object: %s', [FPath]);
+    LRoot := TJSONObject(LVal);
 
     LImpl := TConfigImpl.Create;
     LConfig := LImpl;   { refcounted: auto-freed if any exception raises before Register }
@@ -268,7 +277,7 @@ begin
         LEnvMapVal := LRoot.FindValue('env');
         if LEnvMapVal is TJSONObject then
         begin
-          LEnvVal := TJSONObject(LEnvMapVal).FindValue(FEnv);
+          LEnvVal := TJSONObject(LEnvMapVal).GetValue(FEnv);
           if LEnvVal is TJSONObject then
             LEnvSection := TJSONObject(LEnvVal);
         end;
@@ -285,7 +294,7 @@ begin
         raise EOasisConfigError.CreateFmt('Config file structure invalid: %s (%s)', [FPath, E.Message]);
     end;
   finally
-    LRoot.Free;
+    LVal.Free;
   end;
 end;
 

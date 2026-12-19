@@ -122,6 +122,7 @@ type
     FDisposed: Boolean;
     FOnPluginFailed: TPluginFailedEvent;
     procedure CheckOwnerThread;
+    procedure DetachChild(const AChild: IContext);
     procedure DisposeInternal(ACheckThread: Boolean);
     function  FindPluginByFiber(const AFiber: IEffectScope): Integer;
     procedure MountUnderFreshFiber(const AName: string; AApply: TProc<IContext>;
@@ -443,10 +444,18 @@ begin
   DisposeInternal(False);
 end;
 
+procedure TContext.DetachChild(const AChild: IContext);
+begin
+  if not FDisposed then
+    FChildren.Remove(AChild);
+end;
+
 procedure TContext.DisposeInternal(ACheckThread: Boolean);
 var
   I: Integer;
   LErrors: TOasisErrorBag;
+  LMsgs: TArray<string>;
+  LParentCtx: TContext;
 begin
   if FDisposed then
     Exit;
@@ -491,8 +500,20 @@ begin
   if FEvents <> nil then
     FEvents.SetOwnerScope(nil);
 
+  LMsgs := nil;
   if LErrors.HasErrors then
-    raise EOasisDisposeError.Create(LErrors.ToArray);
+    LMsgs := LErrors.ToArray;
+  { FIX-10: only explicit Dispose (ACheckThread=True, never DisposeUnchecked/Destroy
+    at RefCount=0) when parent is a same-thread TContext. Placed BEFORE raise so
+    throwing cleanups still detach, and as the LAST statement touching Self. }
+  if ACheckThread and (FParent <> nil) and ((FParent as TObject) is TContext) then
+  begin
+    LParentCtx := TContext(FParent as TObject);
+    if LParentCtx.FOwnerThreadID = TThread.CurrentThread.ThreadID then
+      LParentCtx.DetachChild(Self);
+  end;
+  if Length(LMsgs) > 0 then
+    raise EOasisDisposeError.Create(LMsgs);
 end;
 
 procedure TContext.Reload;

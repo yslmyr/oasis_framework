@@ -235,7 +235,7 @@ begin
   FCtx := ACtx;
   FTicks := 0;
   FreeOnTerminate := False;
-  inherited Create(False);
+  inherited Create(True);
 end;
 
 procedure TJobThread.Execute;
@@ -247,10 +247,12 @@ begin
     begin
       if Terminated then Exit;
       Sleep(230);
+      if Terminated then Exit;
       FCtx.Events.Emit(EV_JOB_PROGRESS, [I, 5]);
       Inc(FTicks);
     end;
-    FCtx.Events.Emit(EV_JOB_DONE, ['background job finished']);
+    if not Terminated then
+      FCtx.Events.Emit(EV_JOB_DONE, ['background job finished']);
   except
     ;   { never let the thread die silently-naked; the demo tolerates stops }
   end;

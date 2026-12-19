@@ -45,6 +45,8 @@ type
     FScenarioRunning: Boolean;
     FQuiet: Boolean;
     FJobDoneFlag: Boolean;
+    FActiveJob: TJobThread;
+    FClosing: Boolean;
 
     { playground / monitor state }
     FEmitCount: Integer;
@@ -72,6 +74,7 @@ type
     procedure Log(const AMsg: string);
     procedure SafeLog(const AMsg: string);
     procedure SafeQueue(AProc: TProc);
+    procedure CleanupActiveJob;
     function ArgsToStr(const AArgs: array of const): string;
     function ArgInt(const AArgs: array of const; AIndex: Integer): Integer;
     function ArgText(const AArgs: array of const; AIndex: Integer): string;
@@ -206,6 +209,7 @@ procedure TShowroomForm.SafeQueue(AProc: TProc);
 var
   LInv: IUIInvoker;
 begin
+  if FClosing then Exit;
   if MainThreadID = GetCurrentThreadId then
   begin
     AProc();
@@ -213,7 +217,12 @@ begin
   end;
   LInv := FInvoker;
   if LInv <> nil then
-    LInv.Queue(AProc);
+    LInv.Queue(
+      procedure
+      begin
+        if not FClosing then
+          AProc();
+      end);
 end;
 
 procedure TShowroomForm.SafeLog(const AMsg: string);
@@ -304,10 +313,25 @@ begin
   Log('[host] 就绪：基线插件 ui-invoker 与 json-config 已挂载，六个演示区随时可点。');
 end;
 
+procedure TShowroomForm.CleanupActiveJob;
+begin
+  if FActiveJob <> nil then
+  begin
+    FActiveJob.OnTerminate := nil;
+    { Never call WaitFor directly on a Create(True) suspended thread.
+      TThread.Destroy -> ShutdownThread safely terminates, resumes if needed,
+      waits for FStarted, and joins. }
+    FreeAndNil(FActiveJob);
+  end;
+end;
+
 destructor TShowroomForm.Destroy;
 var
   I: Integer;
 begin
+  FClosing := True;
+  CleanupActiveJob;
+  CheckSynchronize(0);
   if FHost <> nil then
   begin
     for I := FSessions.Count - 1 downto 0 do
@@ -809,10 +833,9 @@ begin
     Log('[提示] 队列中仍有 PENDING 插件，请先点「清场重置」。');
     Exit;
   end;
+  ResetScenario('[演示①] 乱序挂载：先挂 greeter（它依赖的服务还不存在）…');
   FScenarioRunning := True;
   FOrderBtn.Enabled := False;
-
-  ResetScenario('[演示①] 乱序挂载：先挂 greeter（它依赖的服务还不存在）…');
   FHost.Mount(TGreeterPlugin.Create);
   RefreshList;
   Delayed(900,
@@ -990,21 +1013,22 @@ begin
 end;
 
 procedure TShowroomForm.JobClick(Sender: TObject);
-var
-  LJob: TJobThread;
 begin
   if not FJobBtn.Enabled then Exit;
+  CleanupActiveJob;
   FJobBtn.Enabled := False;
   FJobDoneFlag := False;
   FProgressTicks := 0;
   FProgress.Position := 0;
-  LJob := TJobThread.Create(FHost.Root);
-  LJob.OnTerminate := ThreadDone;
+  FActiveJob := TJobThread.Create(FHost.Root);
+  FActiveJob.OnTerminate := ThreadDone;
+  FActiveJob.Start;
   Log('[演示⑥] 工作线程启动：它在后台线程直接 Emit —— 监听器因此跑在工作线程上，触碰 UI 只能通过 IUIInvoker 封送回来。');
 end;
 
 procedure TShowroomForm.ThreadDone(Sender: TObject);
 begin
+  if FClosing then Exit;
   FJobDoneFlag := True;
   FJobBtn.Enabled := True;
 end;
@@ -1087,7 +1111,6 @@ var
   LGBadge, LFBadge: string;
   LRes: TValue;
   LDeadline: Cardinal;
-  LJob: TJobThread;
 begin
   GSelfTestFailures := 0;
   FSelReport := TStringList.Create;
@@ -1199,11 +1222,13 @@ begin
     Check('S6: pass-through reaches end', LWfEnd and (FWfPassCalled = 1));
 
     { ---- S7: worker thread + marshaled progress ---- }
+    CleanupActiveJob;
     FProgressTicks := 0;
     FJobDoneFlag := False;
     FQuiet := False;
-    LJob := TJobThread.Create(FHost.Root);
-    LJob.OnTerminate := ThreadDone;
+    FActiveJob := TJobThread.Create(FHost.Root);
+    FActiveJob.OnTerminate := ThreadDone;
+    FActiveJob.Start;
     LDeadline := GetTickCount + 6000;
     while (not FJobDoneFlag) and (GetTickCount < LDeadline) do
     begin
@@ -1220,6 +1245,7 @@ begin
       FSelReport.Add('SHOWROOM SELFTEST: FAILED (' + IntToStr(GSelfTestFailures) +
         ' failures)');
   finally
+    CleanupActiveJob;
     FQuiet := False;
     if FSelReport <> nil then
     try

@@ -121,7 +121,16 @@ procedure TMormotServicesPlugin.Apply(const Ctx: IContext);
 
 var
   I: Integer;
+  LInfo: PRttiInfo;
 begin
+  if FResolver = nil then
+    raise EOasisError.Create('mORMot resolver cannot be nil');
+  for I := 0 to Length(FInterfaces) - 1 do
+  begin
+    LInfo := FInterfaces[I];
+    if (LInfo = nil) or (LInfo^.InterfaceGuid = nil) then
+      raise EOasisError.Create('mORMot mirrored interface must have a valid GUID');
+  end;
   { nested RegisterOne: value parameters give each closure its own AGuid/AInfo
     (Delphi anonymous methods capture by reference - loop vars would be shared).
     GUID via mormot's own TRttiInfo.InterfaceGuid (PRttiInfo lives in
@@ -140,7 +149,8 @@ end;
 
 function TOasisResolver.TryResolve(aInterface: PRttiInfo; out Obj): Boolean;
 var
-  LInst: IInterface;
+  LInst, LConv: IInterface;
+  LGuid: PGuid;
 begin
   { Reverse of the forward closure above: pull ONE instance out of the Oasis
     registry (GUID via mormot's TRttiInfo extension, like Apply) and CONVERT
@@ -152,16 +162,33 @@ begin
     instances via GetInterfaceFromEntry; its fDependencies path converts via
     GetInterface(guid, Obj) - QueryInterface passthrough is the IInterface-
     side equivalent, and it grants the caller the single _AddRef (S_OK = 0,
-    spec 5.2/N1); LInst's own take is released at scope exit. }
-  Result := FRegistry.Resolve(aInterface^.InterfaceGuid^, LInst);
+    spec 5.2/N1); LInst's own take is released at scope exit.
+
+    Clear untyped out slot first: mORMot ResolveByPair/AutoResolve pass a raw
+    pointer dereference, so the compiler does not emit _IntfClear on overwrite. }
+  IInterface(Obj) := nil;
+  if (FRegistry = nil) or (aInterface = nil) then
+    Exit(False);
+  LGuid := aInterface^.InterfaceGuid;
+  if LGuid = nil then
+    Exit(False);
+  Result := FRegistry.Resolve(LGuid^, LInst) and
+            (LInst.QueryInterface(LGuid^, LConv) = 0);
   if Result then
-    Result := LInst.QueryInterface(aInterface^.InterfaceGuid^, Obj) = 0;
+    IInterface(Obj) := LConv;
 end;
 
 function TOasisResolver.Implements(aInterface: PRttiInfo): Boolean;
+var
+  LGuid: PGuid;
 begin
   { Has never triggers a factory build - cheap probe, mirrors registry semantics. }
-  Result := FRegistry.Has(aInterface^.InterfaceGuid^);
+  if (FRegistry = nil) or (aInterface = nil) then
+    Exit(False);
+  LGuid := aInterface^.InterfaceGuid;
+  if LGuid = nil then
+    Exit(False);
+  Result := FRegistry.Has(LGuid^);
 end;
 
 end.

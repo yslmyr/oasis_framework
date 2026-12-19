@@ -26,6 +26,11 @@ uses
 
 type
   TSuiteMainForm = class(TForm)
+  private type
+    TViewEntry = record
+      View: ISuiteView;
+      Sheet: TTabSheet;
+    end;
   private
     FHost: THost;
     FList: TListView;
@@ -33,7 +38,7 @@ type
     FLog: TMemo;
     FStatus: TStatusBar;
     FToolbar: TPanel;
-    FViews: TList<ISuiteView>;
+    FViews: TList<TViewEntry>;
     FMounted: TList<string>;
     FSelfTestFailed: Boolean;
     procedure BuildUi;
@@ -41,6 +46,7 @@ type
     procedure RefreshList;
     procedure BtnClick(Sender: TObject);
     function ModulePath(const AFolder: string): string;
+    procedure AddMounted(const AName: string);
     function MountModule(const AFolder, AFactory: string): Boolean;
     procedure LoadOne;
     procedure LoadAll;
@@ -113,7 +119,7 @@ var
 begin
   inherited CreateNew(AOwner);
   GSuiteMainForm := Self;
-  FViews := TList<ISuiteView>.Create;
+  FViews := TList<TViewEntry>.Create;
   FMounted := TList<string>.Create;
   FMounted.Add('shell-host');
   BuildUi;
@@ -233,6 +239,16 @@ begin
     '..\modules\' + AFolder + '\' + AFolder + '.bpl');
 end;
 
+procedure TSuiteMainForm.AddMounted(const AName: string);
+var
+  I: Integer;
+begin
+  for I := 0 to FMounted.Count - 1 do
+    if SameText(FMounted[I], AName) then
+      Exit;
+  FMounted.Add(AName);
+end;
+
 function TSuiteMainForm.MountModule(const AFolder, AFactory: string): Boolean;
 var
   LPath: string;
@@ -244,7 +260,7 @@ begin
     Exit(False);
   end;
   FHost.Mount('bpl:' + LPath + ';factory=' + AFactory);
-  FMounted.Add('suite-' + Copy(AFolder, 6, MaxInt).ToLower);   { 'SuiteCore' -> 'suite-core' }
+  AddMounted('suite-' + Copy(AFolder, 6, MaxInt).ToLower);   { 'SuiteCore' -> 'suite-core' }
   LogLine('mounted ' + AFolder + ' (' + AFactory + ')');
   Result := True;
 end;
@@ -252,6 +268,7 @@ end;
 procedure TSuiteMainForm.LoadOne;
 var
   LDlg: TOpenDialog;
+  LBase, LName: string;
 begin
   LDlg := TOpenDialog.Create(nil);
   try
@@ -259,9 +276,13 @@ begin
     LDlg.InitialDir := ExpandFileName(ExtractFilePath(ParamStr(0)) + '..\modules');
     if LDlg.Execute then
     begin
-      FHost.Mount('bpl:' + LDlg.FileName + ';factory=' +
-        Copy(ExtractFileName(LDlg.FileName), 1,
-          Length(ExtractFileName(LDlg.FileName)) - 4) + 'Factory');
+      LBase := ChangeFileExt(ExtractFileName(LDlg.FileName), '');
+      FHost.Mount('bpl:' + LDlg.FileName + ';factory=T' + LBase + 'Factory');
+      if LBase.StartsWith('Suite', True) and (Length(LBase) > 5) then
+        LName := 'suite-' + Copy(LBase, 6, MaxInt).ToLower
+      else
+        LName := LBase.ToLower;
+      AddMounted(LName);
       LogLine('mounted ' + ExtractFileName(LDlg.FileName));
     end;
   finally
@@ -285,12 +306,14 @@ end;
 procedure TSuiteMainForm.UnloadSelected;
 begin
   if (FList.Selected <> nil) and (FList.Selected.Caption <> 'shell-host') then
-    if FHost.Root.Unload(FList.Selected.Caption) then
+    if FHost.Unload(FList.Selected.Caption) then
       LogLine('unloaded ' + FList.Selected.Caption);
 end;
 
 procedure TSuiteMainForm.ReloadSelected;
 begin
+  { Keep FHost.Root.Reload: intentional in-place fiber reload of an already-loaded
+    plugin without unloading its BPL package. }
   if (FList.Selected <> nil) and (FList.Selected.Caption <> 'shell-host') then
     if FHost.Root.Reload(FList.Selected.Caption) then
       LogLine('reloaded ' + FList.Selected.Caption);
@@ -344,12 +367,15 @@ end;
 procedure TSuiteMainForm.AddView(AView: ISuiteView);
 var
   LSheet: TTabSheet;
+  LEntry: TViewEntry;
 begin
   LSheet := TTabSheet.Create(FPages);
   LSheet.PageControl := FPages;
   LSheet.Caption := AView.Caption;
   AView.CreateView(LSheet).Parent := LSheet;
-  FViews.Add(AView);
+  LEntry.View := AView;
+  LEntry.Sheet := LSheet;
+  FViews.Add(LEntry);
   LogLine('view added: ' + AView.Caption);
   RefreshList;
 end;
@@ -359,10 +385,11 @@ var
   I: Integer;
 begin
   for I := FViews.Count - 1 downto 0 do
-    if FViews[I] = AView then
+    if FViews[I].View = AView then
     begin
       LogLine('view removed: ' + AView.Caption);
-      FViews.Delete(I);   { the TTabSheet (owned by FPages) frees the module's controls }
+      FViews[I].Sheet.Free;
+      FViews.Delete(I);
     end;
   RefreshList;
 end;
@@ -425,7 +452,7 @@ begin
       and MountModule('SuiteOrders', 'TSuiteOrdersFactory'));
     Pump(300);
     Check(2, 'both UI modules PENDING (deps not resolvable), no tabs',
-      (Length(FHost.PendingPlugins) = 2) and (FViews.Count = 0));
+      (Length(FHost.PendingPlugins) = 2) and (FViews.Count = 0) and (FPages.PageCount = 0));
 
     Check(3, 'mount SuiteCore (services)', MountModule('SuiteCore', 'TSuiteCoreFactory'));
     Pump(600);
@@ -435,7 +462,7 @@ begin
        GetEnumName(TypeInfo(TFiberState), Ord(FHost.PluginState('suite-orders'))),
        FViews.Count, Length(FHost.PendingPlugins), Length(FHost.FailedPlugins)]));
     Check(4, 'core activated the UI modules: no pending, 2 tabs',
-      (Length(FHost.PendingPlugins) = 0) and (FViews.Count = 2));
+      (Length(FHost.PendingPlugins) = 0) and (FViews.Count = 2) and (FPages.PageCount = 2));
 
     { 5: cross-BPL [Inject] - dashboard renders from the injected services }
     Check(5, 'dashboard injected deps (clock text carries settings prefix)',
@@ -466,7 +493,7 @@ begin
     FHost.Unload('suite-core');
     Pump(400);
     Check(9, 'cascade + BPL unload: 2 pending, 0 tabs, BPL unmapped, Inject cache evicted',
-      (Length(FHost.PendingPlugins) = 2) and (FViews.Count = 0)
+      (Length(FHost.PendingPlugins) = 2) and (FViews.Count = 0) and (FPages.PageCount = 0)
       and (GetModuleHandle(PChar(ModulePath('SuiteCore'))) = 0)
       and (GetClass('TSuiteCoreFactory') = nil)
       and (TOasisInjector.CacheCount < LCacheBefore));
@@ -476,7 +503,7 @@ begin
     Check(10, 're-mount SuiteCore in-process', MountModule('SuiteCore', 'TSuiteCoreFactory'));
     Pump(600);
     Check(11, 'healed: no pending, 2 tabs again, fresh prefix default',
-      (Length(FHost.PendingPlugins) = 0) and (FViews.Count = 2)
+      (Length(FHost.PendingPlugins) = 0) and (FViews.Count = 2) and (FPages.PageCount = 2)
       and Dash.ClockText.Contains('ACME'));
 
     { 12: verify TBplPluginLoader.Unload detaches TBplFactorySlot before UnloadPackage }

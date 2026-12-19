@@ -15,6 +15,12 @@
       The parallelism is in concurrent listener execution on the pool — the
       actual value Cordis 'parallel' provides. A non-blocking IOmniFuture<Integer>
       variant is a future refinement.
+    - DEADLOCK RED-LINE: Because Parallel and SerialAsync block the calling
+      thread until all futures complete, NEVER call IUIInvoker.Sync (or
+      TThread.Synchronize) from an async listener while the main/UI thread is
+      blocked inside Parallel or SerialAsync - that causes an immediate
+      deadlock. Use IUIInvoker.Queue instead (or call Parallel/SerialAsync from
+      a background thread).
   Like the sync bus, an OnAsync registration creates a bus<->owner-scope
   reference cycle broken by calling the scope's Dispose.
 
@@ -280,6 +286,17 @@ begin
     end;
     Result := LFutures.Count;
   finally
+    { FIX-09: TOmniFuture<T>.Destroy (OtlParallel.pas:5099-5123) only signals
+      Terminate without waiting for the worker thread. If an exception aborts
+      the launch or join loop early, force every already-created future to
+      finish before freeing LFutures so no worker outlives this call. }
+    for LFut in LFutures do
+      if (LFut <> nil) and (not LFut.IsDone) then
+        try
+          LFut.Value;
+        except
+          on Exception do ;
+        end;
     LFutures.Free;
   end;
   if LErrors.HasErrors then

@@ -24,6 +24,13 @@ type
     function Add(A, B: Integer): Integer;
   end;
 
+  TTrackedCalcImpl = class(TInterfacedObject, IMormotCalc)
+  public
+    class var Destroys: Integer;
+    destructor Destroy; override;
+    function Add(A, B: Integer): Integer;
+  end;
+
   IMormotClock = interface
     ['{33333333-0000-0000-0000-000000000002}']
     function Tick: Integer;
@@ -61,11 +68,23 @@ type
     [Test] procedure OwnsResolver_False_Keeps_Container;
     [Test] procedure Reverse_Bridge_Resolves_Oasis_Service_Into_Mormot;
     [Test] procedure Reverse_Bridge_Failure_Path_Returns_False;
+    [Test] procedure Reverse_Bridge_TryResolve_Overwrite_And_NilGuards_NoLeak;
   end;
 
 implementation
 
 function TMormotCalcImpl.Add(A, B: Integer): Integer;
+begin
+  Result := A + B;
+end;
+
+destructor TTrackedCalcImpl.Destroy;
+begin
+  Inc(Destroys);
+  inherited Destroy;
+end;
+
+function TTrackedCalcImpl.Add(A, B: Integer): Integer;
 begin
   Result := A + B;
 end;
@@ -275,6 +294,93 @@ begin
       Assert.IsNotNull(Pointer(Obj));
     finally
       Res.Free;
+    end;
+  finally
+    Ctx.Dispose;
+  end;
+end;
+
+procedure TMormotBridgeTests.Reverse_Bridge_TryResolve_Overwrite_And_NilGuards_NoLeak;
+var
+  Ctx: IContext;
+  Res, NilRes: TOasisResolver;
+  Slot: IMormotCalc;
+  Obj: IInterface;
+  List: TInterfaceResolverList;
+  Bridge: TMormotServicesPlugin;
+begin
+  TTrackedCalcImpl.Destroys := 0;
+  Ctx := TContext.Create('t');
+  try
+    Ctx.Services.Register(IMormotCalc, TMormotCalcImpl.Create);
+    Res := TOasisResolver.Create(Ctx.Services);
+    try
+      { Overwrite populated slot on success: old instance must be released }
+      Slot := TTrackedCalcImpl.Create;
+      Assert.AreEqual<Integer>(0, TTrackedCalcImpl.Destroys);
+      Res.ResolveByPair([TypeInfo(IMormotCalc), @Slot], True);
+      Assert.AreEqual<Integer>(1, TTrackedCalcImpl.Destroys);
+      Assert.IsNotNull(Pointer(Slot));
+      Assert.AreEqual<Integer>(11, Slot.Add(5, 6));
+
+      { Overwrite populated slot on failure: old instance released and slot cleared }
+      Slot := TTrackedCalcImpl.Create;
+      Res.ResolveByPair([TypeInfo(IMormotClock), @Slot], False);
+      Assert.AreEqual<Integer>(2, TTrackedCalcImpl.Destroys);
+      Assert.IsNull(Pointer(Slot));
+
+      { TOasisResolver nil & non-interface (nil InterfaceGuid) guards }
+      Obj := nil;
+      Assert.IsFalse(Res.Implements(nil));
+      Assert.IsFalse(Res.Implements(TypeInfo(Integer)));
+      Assert.IsFalse(Res.TryResolve(nil, Obj));
+      Assert.IsNull(Pointer(Obj));
+      Assert.IsFalse(Res.TryResolve(TypeInfo(Integer), Obj));
+      Assert.IsNull(Pointer(Obj));
+    finally
+      Res.Free;
+    end;
+
+    NilRes := TOasisResolver.Create(nil);
+    try
+      Assert.IsFalse(NilRes.Implements(TypeInfo(IMormotCalc)));
+      Assert.IsFalse(NilRes.TryResolve(TypeInfo(IMormotCalc), Obj));
+      Assert.IsNull(Pointer(Obj));
+    finally
+      NilRes.Free;
+    end;
+
+    { TMormotServicesPlugin.Apply nil & nil InterfaceGuid guards }
+    Bridge := TMormotServicesPlugin.Create(nil, [TypeInfo(IMormotCalc)], False);
+    try
+      Assert.WillRaise(
+        procedure begin Bridge.Apply(Ctx); end,
+        EOasisError);
+    finally
+      Bridge.Free;
+    end;
+
+    List := TInterfaceResolverList.Create;
+    try
+      Bridge := TMormotServicesPlugin.Create(List, [nil], False);
+      try
+        Assert.WillRaise(
+          procedure begin Bridge.Apply(Ctx); end,
+          EOasisError);
+      finally
+        Bridge.Free;
+      end;
+
+      Bridge := TMormotServicesPlugin.Create(List, [TypeInfo(Integer)], False);
+      try
+        Assert.WillRaise(
+          procedure begin Bridge.Apply(Ctx); end,
+          EOasisError);
+      finally
+        Bridge.Free;
+      end;
+    finally
+      List.Free;
     end;
   finally
     Ctx.Dispose;

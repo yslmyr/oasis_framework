@@ -4,7 +4,7 @@ interface
 
 uses
   DUnitX.TestFramework, System.SysUtils, System.IOUtils,
-  Oasis.Types, Oasis.Context, Oasis.Plugin, Oasis.Loader, Oasis.Host, Oasis.Config;
+  Oasis.Types, Oasis.Errors, Oasis.Context, Oasis.Plugin, Oasis.Loader, Oasis.Host, Oasis.Config;
 
 type
   TNamedPlugin = class(TOasisPlugin)
@@ -39,6 +39,18 @@ type
 
     [Test]
     procedure Invalid_Config_Types_Fail_The_Plugin;
+
+    [Test]
+    procedure Env_Layer_Supports_Dotted_Name;
+
+    [Test]
+    procedure Json_Array_Root_Raises_EOasisConfigError_Without_Leak;
+
+    [Test]
+    procedure Null_Config_Entry_Falls_Back_To_Default_And_HasValue_False;
+
+    [Test]
+    procedure Custom_Plugin_Name_And_Default_Name_Compatibility;
   end;
 
 implementation
@@ -305,6 +317,148 @@ begin
     Assert.AreEqual(fsActive, Ctx.PluginState('json-config'));
     Assert.IsTrue(Ctx.Services.Has(IOasisConfig));
     Ctx.Dispose;
+  finally
+    if TFile.Exists(LPath) then
+      TFile.Delete(LPath);
+  end;
+end;
+
+procedure TConfigTests.Env_Layer_Supports_Dotted_Name;
+var
+  Ctx: IContext;
+  LPath: string;
+  LCfg: IOasisConfig;
+begin
+  LPath := TPath.Combine(TPath.GetTempPath, 'oasis_cfg_dotted_env.json');
+  TFile.WriteAllText(LPath,
+    '{"plugins":{"api":{"config":{"port":"8080","prefix":"Hi"}}},' +
+    '"env":{"prod.eu":{"plugins":{"api":{"config":{"port":"9443"}}}}}}');
+  try
+    Ctx := TContext.Create('root');
+    try
+      Ctx.Plugin(TJsonConfigPlugin.Create(LPath, 'prod.eu'));
+      Assert.AreEqual(fsActive, Ctx.PluginState('json-config'));
+      LCfg := Ctx.Services.Get(IOasisConfig) as IOasisConfig;
+      Assert.AreEqual('9443', LCfg.Value('api', 'port', ''));
+      Assert.AreEqual('Hi', LCfg.Value('api', 'prefix', ''));
+    finally
+      Ctx.Dispose;
+    end;
+  finally
+    if TFile.Exists(LPath) then
+      TFile.Delete(LPath);
+  end;
+end;
+
+procedure TConfigTests.Json_Array_Root_Raises_EOasisConfigError_Without_Leak;
+var
+  LPath: string;
+  Ctx: IContext;
+  LPlugin: IPlugin;
+  LRaised: Boolean;
+  Host: THost;
+begin
+  LPath := TPath.Combine(TPath.GetTempPath, 'oasis_cfg_array_root.json');
+  TFile.WriteAllText(LPath, '[1,2]');
+  try
+    LRaised := False;
+    Ctx := TContext.Create('root');
+    try
+      LPlugin := TJsonConfigPlugin.Create(LPath);
+      try
+        LPlugin.Apply(Ctx);
+      except
+        on E: Exception do
+        begin
+          LRaised := True;
+          Assert.IsTrue(E is EOasisConfigError, 'expected EOasisConfigError');
+          Assert.IsTrue(E is EOasisError, 'EOasisConfigError must inherit EOasisError');
+        end;
+      end;
+      Assert.IsTrue(LRaised, 'JSON array root must raise EOasisConfigError');
+    finally
+      LPlugin := nil;
+      Ctx.Dispose;
+    end;
+
+    Host := THost.Create;
+    try
+      Host.Mount(TJsonConfigPlugin.Create(LPath));
+      Assert.AreEqual(fsFailed, Host.PluginState('json-config'));
+      Assert.AreEqual<Integer>(1, Integer(Length(Host.FailedPlugins)));
+      Assert.IsFalse(Host.Root.Services.Has(IOasisConfig));
+    finally
+      Host.Free;
+    end;
+  finally
+    if TFile.Exists(LPath) then
+      TFile.Delete(LPath);
+  end;
+end;
+
+procedure TConfigTests.Null_Config_Entry_Falls_Back_To_Default_And_HasValue_False;
+var
+  Ctx: IContext;
+  LPath: string;
+  LCfg: IOasisConfig;
+begin
+  LPath := TPath.Combine(TPath.GetTempPath, 'oasis_cfg_null_entry.json');
+  TFile.WriteAllText(LPath,
+    '{"plugins":{"app":{"config":{"empty":null,"present":"ok"}}}}');
+  try
+    Ctx := TContext.Create('root');
+    try
+      Ctx.Plugin(TJsonConfigPlugin.Create(LPath));
+      LCfg := Ctx.Services.Get(IOasisConfig) as IOasisConfig;
+      Assert.IsFalse(LCfg.HasValue('app', 'empty'));
+      Assert.AreEqual('fallback', LCfg.Value('app', 'empty', 'fallback'));
+      Assert.AreEqual<Integer>(42, LCfg.Int('app', 'empty', 42));
+      Assert.IsTrue(LCfg.Bool('app', 'empty', True));
+      Assert.AreEqual(Double(1.25), LCfg.Float('app', 'empty', 1.25));
+      Assert.IsTrue(LCfg.HasValue('app', 'present'));
+      Assert.AreEqual('ok', LCfg.Value('app', 'present', ''));
+    finally
+      Ctx.Dispose;
+    end;
+  finally
+    if TFile.Exists(LPath) then
+      TFile.Delete(LPath);
+  end;
+end;
+
+procedure TConfigTests.Custom_Plugin_Name_And_Default_Name_Compatibility;
+var
+  LPath: string;
+  P1, P2, PEmpty, PCustom: IPlugin;
+  Ctx: IContext;
+  LCfg: IOasisConfig;
+begin
+  LPath := TPath.Combine(TPath.GetTempPath, 'oasis_cfg_custom_name.json');
+  TFile.WriteAllText(LPath, '{"plugins":{"app":{"config":{"k":"v"}}}}');
+  try
+    P1 := TJsonConfigPlugin.Create(LPath);
+    P2 := TJsonConfigPlugin.Create(LPath, '');
+    PEmpty := TJsonConfigPlugin.Create(LPath, '', '');
+    PCustom := TJsonConfigPlugin.Create(LPath, '', 'custom-cfg');
+    Assert.AreEqual('json-config', P1.PluginName);
+    Assert.AreEqual('json-config', P2.PluginName);
+    Assert.AreEqual('json-config', PEmpty.PluginName);
+    Assert.AreEqual('custom-cfg', PCustom.PluginName);
+    P1 := nil;
+    P2 := nil;
+    PEmpty := nil;
+
+    Ctx := TContext.Create('root');
+    try
+      Ctx.Plugin(PCustom);
+      PCustom := nil;
+      Assert.AreEqual(fsActive, Ctx.PluginState('custom-cfg'));
+      Assert.AreEqual(fsDisposed, Ctx.PluginState('json-config'));
+      LCfg := Ctx.Services.Get(IOasisConfig) as IOasisConfig;
+      Assert.AreEqual('v', LCfg.Value('app', 'k', ''));
+    finally
+      Ctx.Dispose;
+    end;
   finally
     if TFile.Exists(LPath) then
       TFile.Delete(LPath);

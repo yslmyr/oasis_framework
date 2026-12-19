@@ -37,9 +37,12 @@ type
     procedure Serial(const AEvent: TEventKey; const AArgs: array of const);
     { Returns True if the chain reached the end (no veto); False if short-circuited. }
     function  Waterfall(const AEvent: TEventKey; const AArgs: array of const): Boolean;
-    { bail: run bail listeners in registration order; the first TRUTHY result
-      (OasisIsTruthy) wins, the chain stops and the value is returned. When no
-      listener returns a truthy value, TValue.Empty is returned. }
+    { bail: run bail listeners in registration order with per-listener fault
+      isolation; the first TRUTHY result (OasisIsTruthy) wins, the chain stops
+      and the value is returned. Earlier isolated exceptions are suppressed when
+      a subsequent listener or parent bus returns a truthy value; only when the
+      whole chain yields no truthy result does Bail raise an aggregated
+      EOasisEventError (or return TValue.Empty when no errors occurred). }
     function  Bail(const AEvent: TEventKey; const AArgs: array of const): TValue;
     { Typed-payload dispatch: invokes OnValue listeners with the payload as a
       TValue (bridge for the strongly-typed On<TPayload> wrapper). }
@@ -304,18 +307,35 @@ function TEventBus.Bail(const AEvent: TEventKey;
 var
   LArr: TListenerArray;
   LIndex: Integer;
+  LCandidate: TValue;
+  LErrors: TOasisErrorBag;
+  LMsg: string;
 begin
   Result := TValue.Empty;
   LArr := SnapshotListeners(AEvent);
+  LErrors := Default(TOasisErrorBag);
   for LIndex := 0 to High(LArr) do
     if LArr[LIndex].Kind = lkBail then
-    begin
-      Result := LArr[LIndex].Bail(AArgs);
-      if OasisIsTruthy(Result) then
-        Exit;   { first truthy result wins - stop the chain }
+    try
+      LCandidate := LArr[LIndex].Bail(AArgs);
+      if OasisIsTruthy(LCandidate) then
+        Exit(LCandidate);   { first truthy result wins - stop the chain }
+    except
+      on E: Exception do
+        LErrors.Add(E);
     end;
   if FParent <> nil then
-    Result := FParent.Bail(AEvent, AArgs);
+  try
+    LCandidate := FParent.Bail(AEvent, AArgs);
+    if OasisIsTruthy(LCandidate) then
+      Exit(LCandidate);
+  except
+    on E: EOasisEventError do
+      for LMsg in E.Messages do
+        LErrors.Add(LMsg);
+  end;
+  if LErrors.HasErrors then
+    raise EOasisEventError.Create(LErrors.ToArray);
 end;
 
 procedure TEventBus.EmitValue(const AEvent: TEventKey; const AValue: TValue);

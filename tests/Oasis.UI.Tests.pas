@@ -4,7 +4,7 @@ interface
 
 uses
   DUnitX.TestFramework, System.SysUtils, System.Classes,
-  Oasis.Context, Oasis.Plugin, Oasis.UI;
+  Oasis.Errors, Oasis.Context, Oasis.Plugin, Oasis.UI;
 
 type
   [TestFixture]
@@ -15,6 +15,9 @@ type
 
     [Test]
     procedure Sync_Marshals_To_Main_Thread;
+
+    [Test]
+    procedure Queue_And_Sync_Nil_Raises_EOasisError;
   end;
 
 implementation
@@ -106,6 +109,26 @@ begin
   Assert.IsTrue(LDone, 'Sync returned before the closure ran');
   Assert.AreEqual(MainThreadID, LSeen, 'closure ran on the wrong thread');
   Ctx.Dispose;
+end;
+
+procedure TUITests.Queue_And_Sync_Nil_Raises_EOasisError;
+var
+  Ctx: IContext;
+  LInvoker: IUIInvoker;
+begin
+  Ctx := TContext.Create('root');
+  try
+    Ctx.Plugin(TUIInvokerPlugin.Create);
+    LInvoker := Ctx.Services.Get(IUIInvoker) as IUIInvoker;
+    Assert.WillRaise(
+      procedure begin LInvoker.Queue(nil); end,
+      EOasisError);
+    Assert.WillRaise(
+      procedure begin LInvoker.Sync(nil); end,
+      EOasisError);
+  finally
+    Ctx.Dispose;
+  end;
 end;
 
 initialization

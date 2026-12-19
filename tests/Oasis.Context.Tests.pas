@@ -69,11 +69,21 @@ type
 
     [Test]
     procedure Custom_PluginActivator_Intercepts_Class_Plugin_Activation;
+
+    [Test]
+    procedure Fork_Dispose_Detaches_Child_From_LongLived_Parent;
   end;
 
 implementation
 
 type
+  TCountingContext = class(TContext)
+  public
+    class var AliveCount: Integer;
+    constructor Create(const AName: string; AParent: IContext = nil);
+    destructor Destroy; override;
+  end;
+
   TCounterImpl = class(TInterfacedObject, ICounter)
   strict private
     FValue: Integer;
@@ -647,6 +657,20 @@ begin
   Assert.AreEqual(1, LBgCount);
 end;
 
+{ TCountingContext }
+
+constructor TCountingContext.Create(const AName: string; AParent: IContext);
+begin
+  inherited Create(AName, AParent);
+  Inc(AliveCount);
+end;
+
+destructor TCountingContext.Destroy;
+begin
+  Dec(AliveCount);
+  inherited Destroy;
+end;
+
 procedure TContextTests.Custom_PluginActivator_Intercepts_Class_Plugin_Activation;
 var
   LPrev: IPluginActivator;
@@ -696,6 +720,59 @@ begin
   finally
     LTrace.Free;
   end;
+end;
+
+procedure TContextTests.Fork_Dispose_Detaches_Child_From_LongLived_Parent;
+
+  procedure RunNormalDetach;
+  var
+    LParent, LChild: IContext;
+    I: Integer;
+  begin
+    LParent := TCountingContext.Create('parent');
+    for I := 1 to 50 do
+    begin
+      LChild := LParent.Fork('c');
+      LChild.Dispose;
+      LChild := nil;
+    end;
+    { Release without calling LParent.Dispose - only works if disposed children detached }
+    LParent := nil;
+  end;
+
+  procedure RunExceptionPathDetach;
+  var
+    LParent, LChild: IContext;
+    LRaised: Boolean;
+  begin
+    LRaised := False;
+    LParent := TCountingContext.Create('parent-exc');
+    LChild := LParent.Fork('c-exc');
+    LChild.Effects.AddCleanup(
+      procedure
+      begin
+        raise Exception.Create('cleanup-boom');
+      end);
+    try
+      LChild.Dispose;
+    except
+      on EOasisDisposeError do
+        LRaised := True;
+    end;
+    Assert.IsTrue(LRaised, 'expected EOasisDisposeError from throwing child cleanup');
+    LChild := nil;
+    LParent := nil;
+  end;
+
+begin
+  TCountingContext.AliveCount := 0;
+  RunNormalDetach;
+  Assert.AreEqual<Integer>(0, TCountingContext.AliveCount,
+    'disposed fork children must detach from parent on normal Dispose');
+
+  RunExceptionPathDetach;
+  Assert.AreEqual<Integer>(0, TCountingContext.AliveCount,
+    'disposed fork child must detach from parent even when cleanup raises');
 end;
 
 initialization

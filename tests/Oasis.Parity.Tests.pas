@@ -27,6 +27,12 @@ type
     [Test]
     procedure Bail_BubblesToParent;
 
+    [Test]
+    procedure Bail_SingleFalseReturnsEmpty;
+
+    [Test]
+    procedure Bail_ListenerException_Isolated_And_Aggregates;
+
     { #2 strongly-typed events }
     [Test]
     procedure TypedEvent_RecordPayloadRoundtrip;
@@ -61,6 +67,21 @@ type
     procedure Apply(const Ctx: IContext); override;
   end;
 
+  TThrowingParentBus = class(TInterfacedObject, IEventBus)
+  public
+    function On(const AEvent: TEventKey; AHandler: TEventHandler): TDisposer; overload;
+    function OnWaterfall(const AEvent: TEventKey; AHandler: TWaterfallHandler): TDisposer; overload;
+    function OnBail(const AEvent: TEventKey; AHandler: TBailHandler): TDisposer; overload;
+    function OnValue(const AEvent: TEventKey; AHandler: TValueHandler): TDisposer; overload;
+    procedure Emit(const AEvent: TEventKey; const AArgs: array of const);
+    procedure Serial(const AEvent: TEventKey; const AArgs: array of const);
+    function Waterfall(const AEvent: TEventKey; const AArgs: array of const): Boolean;
+    function Bail(const AEvent: TEventKey; const AArgs: array of const): TValue;
+    procedure EmitValue(const AEvent: TEventKey; const AValue: TValue);
+    procedure RemoveListener(const AEvent: TEventKey; AToken: Integer);
+    procedure SetOwnerScope(AScope: IEffectScope);
+  end;
+
 { TNeedCfg }
 
 constructor TNeedCfg.Create;
@@ -83,6 +104,68 @@ end;
 procedure TSteady.Apply(const Ctx: IContext);
 begin
   { no-op plugin - only its state matters }
+end;
+
+{ TThrowingParentBus }
+
+function TThrowingParentBus.On(const AEvent: TEventKey;
+  AHandler: TEventHandler): TDisposer;
+begin
+  Result := nil;
+end;
+
+function TThrowingParentBus.OnWaterfall(const AEvent: TEventKey;
+  AHandler: TWaterfallHandler): TDisposer;
+begin
+  Result := nil;
+end;
+
+function TThrowingParentBus.OnBail(const AEvent: TEventKey;
+  AHandler: TBailHandler): TDisposer;
+begin
+  Result := nil;
+end;
+
+function TThrowingParentBus.OnValue(const AEvent: TEventKey;
+  AHandler: TValueHandler): TDisposer;
+begin
+  Result := nil;
+end;
+
+procedure TThrowingParentBus.Emit(const AEvent: TEventKey;
+  const AArgs: array of const);
+begin
+end;
+
+procedure TThrowingParentBus.Serial(const AEvent: TEventKey;
+  const AArgs: array of const);
+begin
+end;
+
+function TThrowingParentBus.Waterfall(const AEvent: TEventKey;
+  const AArgs: array of const): Boolean;
+begin
+  Result := True;
+end;
+
+function TThrowingParentBus.Bail(const AEvent: TEventKey;
+  const AArgs: array of const): TValue;
+begin
+  raise EOasisError.Create('parent-direct-error');
+end;
+
+procedure TThrowingParentBus.EmitValue(const AEvent: TEventKey;
+  const AValue: TValue);
+begin
+end;
+
+procedure TThrowingParentBus.RemoveListener(const AEvent: TEventKey;
+  AToken: Integer);
+begin
+end;
+
+procedure TThrowingParentBus.SetOwnerScope(AScope: IEffectScope);
+begin
 end;
 
 { TParityTests - bail }
@@ -132,12 +215,12 @@ begin
   LBus.OnBail('q',
     function(const A: array of const): TValue
     begin
-      Result := False;          { falsy boolean }
+      Result := TValue.Empty;   { empty }
     end);
   LBus.OnBail('q',
     function(const A: array of const): TValue
     begin
-      Result := TValue.Empty;   { empty }
+      Result := False;          { falsy boolean last - exposes tail overwrite }
     end);
   Assert.IsTrue(LBus.Bail('q', []).IsEmpty,
     'no truthy result -> TValue.Empty');
@@ -162,6 +245,158 @@ begin
     'fork bail falls through to the parent chain');
   LForkScope.Dispose;
   LRootScope.Dispose;
+end;
+
+procedure TParityTests.Bail_SingleFalseReturnsEmpty;
+var
+  LScope: IEffectScope;
+  LBus: IEventBus;
+begin
+  LScope := TEffectScope.Create;
+  try
+    LBus := TEventBus.Create(LScope, nil);
+    LBus.OnBail('q',
+      function(const A: array of const): TValue
+      begin
+        Result := False;
+      end);
+    Assert.IsTrue(LBus.Bail('q', []).IsEmpty,
+      'single falsy listener must return TValue.Empty');
+  finally
+    LScope.Dispose;
+  end;
+end;
+
+procedure TParityTests.Bail_ListenerException_Isolated_And_Aggregates;
+var
+  LScope, LParentScope, LChildScope: IEffectScope;
+  LBus, LParentBus, LChildBus, LStubParent: IEventBus;
+  LRes: TValue;
+  LAfterFail, LNeverRun, LChildSecondRan: Integer;
+  LAggRaised, LPropagated: Boolean;
+begin
+  { (a) Listener exception isolation + truthy short-circuit suppresses earlier error }
+  LAfterFail := 0;
+  LNeverRun := 0;
+  LScope := TEffectScope.Create;
+  try
+    LBus := TEventBus.Create(LScope, nil);
+    LBus.OnBail('q',
+      function(const A: array of const): TValue
+      begin
+        raise Exception.Create('c-fail-1');
+      end);
+    LBus.OnBail('q',
+      function(const A: array of const): TValue
+      begin
+        Inc(LAfterFail);
+        Result := 'recovered';
+      end);
+    LBus.OnBail('q',
+      function(const A: array of const): TValue
+      begin
+        Inc(LNeverRun);
+        Result := 'never';
+      end);
+    LRes := LBus.Bail('q', []);
+    Assert.AreEqual<Integer>(1, LAfterFail);
+    Assert.AreEqual<Integer>(0, LNeverRun);
+    Assert.AreEqual('recovered', LRes.AsString);
+  finally
+    LScope.Dispose;
+  end;
+
+  { (b) Child + parent TEventBus EOasisEventError aggregation }
+  LChildSecondRan := 0;
+  LAggRaised := False;
+  LParentScope := TEffectScope.Create;
+  LChildScope := TEffectScope.Create;
+  try
+    LParentBus := TEventBus.Create(LParentScope, nil);
+    LChildBus := TEventBus.Create(LChildScope, LParentBus);
+    LChildBus.OnBail('agg',
+      function(const A: array of const): TValue
+      begin
+        raise Exception.Create('child-boom');
+      end);
+    LChildBus.OnBail('agg',
+      function(const A: array of const): TValue
+      begin
+        Inc(LChildSecondRan);
+        Result := False;
+      end);
+    LParentBus.OnBail('agg',
+      function(const A: array of const): TValue
+      begin
+        raise Exception.Create('parent-boom');
+      end);
+    try
+      LChildBus.Bail('agg', []);
+    except
+      on E: EOasisEventError do
+      begin
+        LAggRaised := True;
+        Assert.AreEqual<Integer>(1, LChildSecondRan);
+        Assert.AreEqual<Integer>(2, Integer(Length(E.Messages)));
+        Assert.IsTrue(E.Messages[0].Contains('child-boom'));
+        Assert.IsTrue(E.Messages[1].Contains('parent-boom'));
+      end;
+    end;
+    Assert.IsTrue(LAggRaised, 'expected aggregated EOasisEventError');
+  finally
+    LChildScope.Dispose;
+    LParentScope.Dispose;
+  end;
+
+  { (c) Parent truthy short-circuit suppresses child error }
+  LParentScope := TEffectScope.Create;
+  LChildScope := TEffectScope.Create;
+  try
+    LParentBus := TEventBus.Create(LParentScope, nil);
+    LChildBus := TEventBus.Create(LChildScope, LParentBus);
+    LChildBus.OnBail('save',
+      function(const A: array of const): TValue
+      begin
+        raise Exception.Create('child-suppressed');
+      end);
+    LParentBus.OnBail('save',
+      function(const A: array of const): TValue
+      begin
+        Result := 'parent-saved';
+      end);
+    LRes := LChildBus.Bail('save', []);
+    Assert.AreEqual('parent-saved', LRes.AsString);
+  finally
+    LChildScope.Dispose;
+    LParentScope.Dispose;
+  end;
+
+  { (d) Custom stub IEventBus parent raising EOasisError propagates unmodified }
+  LPropagated := False;
+  LChildScope := TEffectScope.Create;
+  try
+    LStubParent := TThrowingParentBus.Create;
+    LChildBus := TEventBus.Create(LChildScope, LStubParent);
+    LChildBus.OnBail('prop',
+      function(const A: array of const): TValue
+      begin
+        raise Exception.Create('child-before-parent');
+      end);
+    try
+      LChildBus.Bail('prop', []);
+    except
+      on E: EOasisEventError do
+        Assert.Fail('Non-EOasisEventError from parent must not be wrapped into EOasisEventError');
+      on E: EOasisError do
+      begin
+        LPropagated := True;
+        Assert.AreEqual('parent-direct-error', E.Message);
+      end;
+    end;
+    Assert.IsTrue(LPropagated, 'expected parent EOasisError to propagate unmodified');
+  finally
+    LChildScope.Dispose;
+  end;
 end;
 
 { TParityTests - strongly-typed events }
