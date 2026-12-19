@@ -100,6 +100,9 @@ type
 
     [Test]
     procedure Host_Root_Reload_ProviderAndConsumer_ReappliesOnceWithoutDuplicates;
+
+    [Test]
+    procedure CascadeServiceRemoved_InjectException_RecordsFailure_And_CascadesOthers;
   end;
 
 implementation
@@ -180,6 +183,15 @@ type
     FInjectCalls: Integer;
   public
     constructor Create(const AName: string);
+    function Inject: TArray<TGUID>; override;
+    procedure Apply(const Ctx: IContext); override;
+  end;
+
+  TCascadeFlagRaisingInjectPlugin = class(TOasisPlugin)
+  strict private
+    FShouldRaise: PBoolean;
+  public
+    constructor Create(const AName: string; AShouldRaise: PBoolean);
     function Inject: TArray<TGUID>; override;
     procedure Apply(const Ctx: IContext); override;
   end;
@@ -1381,6 +1393,74 @@ begin
     Assert.AreEqual(fsDisposed, Host.PluginState('cons'));
     Assert.IsTrue(Host.Root.Unload('prov'));
     Assert.AreEqual(fsDisposed, Host.PluginState('prov'));
+    Host.Shutdown;
+  finally
+    Host.Free;
+  end;
+end;
+
+{ TCascadeFlagRaisingInjectPlugin }
+
+constructor TCascadeFlagRaisingInjectPlugin.Create(const AName: string; AShouldRaise: PBoolean);
+begin
+  inherited Create(AName);
+  FShouldRaise := AShouldRaise;
+  AddInject(IGreeter);
+end;
+
+function TCascadeFlagRaisingInjectPlugin.Inject: TArray<TGUID>;
+begin
+  if (FShouldRaise <> nil) and FShouldRaise^ then
+    raise EOasisInjectError.Create('cascade-inject-boom');
+  Result := inherited Inject;
+end;
+
+procedure TCascadeFlagRaisingInjectPlugin.Apply(const Ctx: IContext);
+begin
+  { empty concrete override to avoid W1020 }
+end;
+
+procedure THostTests.CascadeServiceRemoved_InjectException_RecordsFailure_And_CascadesOthers;
+var
+  Host: THost;
+  LProvApplies, LConsApplies, LFailedEvents: Integer;
+  LShouldRaise: Boolean;
+  LFailedName, LFailedMsg: string;
+begin
+  LProvApplies := 0;
+  LConsApplies := 0;
+  LFailedEvents := 0;
+  LFailedName := '';
+  LFailedMsg := '';
+  LShouldRaise := False;
+  Host := THost.Create;
+  try
+    Host.Root.Events.On(EV_HOST_PLUGIN_FAILED,
+      procedure(const A: array of const)
+      begin
+        Inc(LFailedEvents);
+        if Length(A) >= 2 then
+        begin
+          LFailedName := string(A[0].VUnicodeString);
+          LFailedMsg := string(A[1].VUnicodeString);
+        end;
+      end);
+    Host.Mount(TReloadCountingProvider.Create('prov', @LProvApplies));
+    Host.Mount(TCascadeFlagRaisingInjectPlugin.Create('bad-cons', @LShouldRaise));
+    Host.Mount(TReloadCountingConsumer.Create('good-cons', @LConsApplies));
+    Host.Start;
+    Assert.AreEqual<Integer>(1, LProvApplies);
+    Assert.AreEqual<Integer>(1, LConsApplies);
+    Assert.AreEqual<Integer>(0, Integer(Length(Host.PendingPlugins)));
+
+    LShouldRaise := True;
+    Assert.IsTrue(Host.Root.Unload('prov'));
+    Assert.AreEqual<Integer>(1, LFailedEvents);
+    Assert.AreEqual('bad-cons', LFailedName);
+    Assert.AreEqual('cascade-inject-boom', LFailedMsg);
+    Assert.AreEqual(fsPending, Host.PluginState('good-cons'));
+    Assert.AreEqual<Integer>(1, Integer(Length(Host.PendingPlugins)));
+    Assert.AreEqual('good-cons', Host.PendingPlugins[0]);
     Host.Shutdown;
   finally
     Host.Free;

@@ -30,11 +30,14 @@ type
     ['{B2C3D4E5-F6A7-4B8C-9D0E-1F2A3B4C5D6F}']
     procedure Register(const AGUID: TGUID; AInstance: IInterface);
     { Register a lazy singleton factory: first Get/Resolve builds and memoizes;
-      Has never triggers a build. Factory closures must NOT capture the
-      registry as IServiceRegistry (refcount cycle) - capture class refs. }
+      Has never triggers a build. Non-EOasisServiceFactoryError exceptions raised
+      by AFactory are wrapped as EOasisServiceFactoryError. Factory closures
+      must NOT capture the registry as IServiceRegistry (refcount cycle) -
+      capture class refs. }
     procedure RegisterFactory(const AGUID: TGUID; AFactory: TFunc<IInterface>);
     { Register a transient factory: every Get/Resolve builds a fresh instance;
-      instance lifetime = the consumer's interface refcount. }
+      instance lifetime = the consumer's interface refcount. Non-EOasisServiceFactoryError
+      exceptions raised by AFactory are wrapped as EOasisServiceFactoryError. }
     procedure RegisterTransient(const AGUID: TGUID; AFactory: TFunc<IInterface>);
     { Remove the local registration for AGUID. Returns True if it existed (and
       fires OnServiceRemoved). }

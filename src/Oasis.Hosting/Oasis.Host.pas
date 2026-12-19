@@ -531,6 +531,7 @@ var
   I: Integer;
   LPlugin: IPlugin;
   LGUID: TGUID;
+  LDeps: TArray<TGUID>;
   LState: TFiberState;
 begin
   if FShuttingDown then
@@ -553,7 +554,17 @@ begin
       end;
       if LState <> fsActive then
         Continue;   { never requeue fsFailed or fsUnloading plugins }
-      for LGUID in LPlugin.Inject do
+      LDeps := nil;
+      try
+        LDeps := LPlugin.Inject;
+      except
+        on E: Exception do
+        begin
+          RecordFailure(LPlugin.PluginName, E.Message, False);
+          Continue;
+        end;
+      end;
+      for LGUID in LDeps do
         if IsEqualGUID(LGUID, AGUID) then
         begin
           { Provider vanished: deactivate the dependent (fiber unload -> its own

@@ -2,7 +2,7 @@
 rem ============================================================================
 rem  Oasis framework - one-click build & test (Delphi 13 / RAD Studio 37.0)
 rem
-rem  Builds the runtime packages, both test suites (runs them), and the demos.
+rem  Builds the runtime packages, builds + runs all test suites (core, OTL, BPL, mORMot) on Win32 and in an isolated Win64 smoke, and builds/runs the demos.
 rem  Edit the paths below if your Delphi or OmniThreadLibrary lives elsewhere.
 rem ============================================================================
 setlocal
@@ -24,6 +24,13 @@ set "BIN=%ROOT%bin"
 
 if exist "%BIN%" rmdir /s /q "%BIN%"
 mkdir "%BIN%"
+mkdir "%BIN%\dcu_otl"
+mkdir "%BIN%\dcu_tests"
+mkdir "%BIN%\dcu_otl_tests"
+mkdir "%BIN%\dcu_bpl_tests"
+mkdir "%BIN%\dcu_otl_demo"
+mkdir "%BIN%\dcu_mormot_tests"
+mkdir "%BIN%\dcu_mormot_demo"
 for %%I in ("%DCC%") do set "DCCBIN=%%~dpI"
 set "PATH=%BIN%;%DCCBIN%;%PATH%"
 
@@ -34,7 +41,7 @@ popd
 pushd "%HOSTING%" && "%DCC%" -B %NS% -U"%CORE%" -U"%HOSTING%" -U"%BIN%" -LE"%BIN%" -LN"%BIN%" Oasis.Hosting.dpk || goto :fail
 popd
 if not exist "%OTL%\OtlParallel.pas" goto :skip_otl_pkg
-pushd "%OTLP%" && "%DCC%" -B %NS% -U"%CORE%" -U"%OTLP%" -U"%OTL%" -U"%OTL%\src" -U"%BIN%" -LE"%BIN%" -LN"%BIN%" Oasis.Otl.dpk || goto :fail
+pushd "%OTLP%" && "%DCC%" -B %NS% -U"%CORE%" -U"%OTLP%" -U"%OTL%" -U"%OTL%\src" -U"%BIN%" -LE"%BIN%" -LN"%BIN%" -NU"%BIN%\dcu_otl" -N0"%BIN%\dcu_otl" Oasis.Otl.dpk || goto :fail
 popd
 goto :after_otl_pkg
 :skip_otl_pkg
@@ -46,13 +53,13 @@ pushd "%UIP%" && "%DCC%" -B %NS% -U"%CORE%" -U"%UIP%" -U"%BIN%" -LE"%BIN%" -LN"%
 popd
 
 echo [2/6] Building + running MVP test suite (Core + Hosting)...
-pushd "%ROOT%tests" && "%DCC%" -B -U"%DUX%" Oasis.Tests.dpr || goto :fail
+pushd "%ROOT%tests" && "%DCC%" -B -U"%DUX%" -NU"%BIN%\dcu_tests" -N0"%BIN%\dcu_tests" Oasis.Tests.dpr || goto :fail
 call :run_checked Oasis.Tests.exe || goto :fail
 popd
 
 echo [3/6] Building + running OTL test suite...
 if not exist "%OTL%\OtlParallel.pas" goto :skip_otl_tests
-pushd "%ROOT%tests\otl" && "%DCC%" -B %NS% -U"%DUX%" -U"%OTL%" -U"%OTL%\src" Oasis.Otl.Tests.dpr || goto :fail
+pushd "%ROOT%tests\otl" && "%DCC%" -B %NS% -U"%DUX%" -U"%OTL%" -U"%OTL%\src" -NU"%BIN%\dcu_otl_tests" -N0"%BIN%\dcu_otl_tests" Oasis.Otl.Tests.dpr || goto :fail
 call :run_checked Oasis.Otl.Tests.exe || goto :fail
 popd
 goto :after_otl_tests
@@ -62,7 +69,7 @@ echo SKIP: OmniThreadLibrary not found at %OTL% - Oasis.Otl.Tests skipped
 
 echo [+] Building + running BPL loader test suite (ProbePlugin + Oasis.Bpl.Tests)...
 pushd "%ROOT%tests\bpl" && "%DCC%" -B %NS% -U"%CORE%" -U"%HOSTING%" -U"%BPLP%" -U"%BIN%" -U. -LE. -LN. ProbePlugin.dpk || goto :fail
-"%DCC%" -B %NS% -U"%DUX%" -U"%CORE%" -U"%HOSTING%" -U"%BPLP%" -U"%BIN%" -U. -LUrtl -LUOasis.Core -LUOasis.Hosting -LUOasis.Bpl Oasis.Bpl.Tests.dpr || goto :fail
+"%DCC%" -B %NS% -U"%DUX%" -U"%CORE%" -U"%HOSTING%" -U"%BPLP%" -U"%BIN%" -U. -NU"%BIN%\dcu_bpl_tests" -N0"%BIN%\dcu_bpl_tests" -LUrtl -LUOasis.Core -LUOasis.Hosting -LUOasis.Bpl Oasis.Bpl.Tests.dpr || goto :fail
 call :run_checked Oasis.Bpl.Tests.exe || goto :fail
 popd
 
@@ -70,7 +77,7 @@ echo [4/6] Building demos...
 pushd "%ROOT%demos\ConsoleDemo" && "%DCC%" -B ConsoleDemo.dpr || goto :fail
 popd
 if not exist "%OTL%\OtlParallel.pas" goto :skip_otl_demo
-pushd "%ROOT%demos\OtlDemo" && "%DCC%" -B %NS% -U"%OTL%" -U"%OTL%\src" OasisOtlDemo.dpr || goto :fail
+pushd "%ROOT%demos\OtlDemo" && "%DCC%" -B %NS% -U"%OTL%" -U"%OTL%\src" -NU"%BIN%\dcu_otl_demo" -N0"%BIN%\dcu_otl_demo" OasisOtlDemo.dpr || goto :fail
 popd
 goto :after_otl_demo
 :skip_otl_demo
@@ -143,10 +150,10 @@ if not defined MORMOT set "MORMOT=D:\code\awesome-pascal\mormot2"
 
 echo [+] Building + running mORMot bridge tests + demo (SKIP when mormot2 absent)...
 if not exist "%MORMOT%\src\core\mormot.core.interfaces.pas" goto :skip_mormot_w32
-pushd "%ROOT%tests\mormot" && "%DCC%" -B %NS% -U"%DUX%" -U"%CORE%" -U"%HOSTING%" -U"%MORMOT%\src\core" -U"%MORMOT%\src\soa" -U"%MORMOT%\static" Oasis.Mormot.Tests.dpr || goto :fail
+pushd "%ROOT%tests\mormot" && "%DCC%" -B %NS% -U"%DUX%" -U"%CORE%" -U"%HOSTING%" -U"%MORMOT%\src\core" -U"%MORMOT%\src\soa" -U"%MORMOT%\static" -NU"%BIN%\dcu_mormot_tests" -N0"%BIN%\dcu_mormot_tests" Oasis.Mormot.Tests.dpr || goto :fail
 call :run_checked Oasis.Mormot.Tests.exe || goto :fail
 popd
-pushd "%ROOT%demos\MormotBridgeDemo" && "%DCC%" -B %NS% -U"%MORMOT%\src\core" -U"%MORMOT%\src\soa" -U"%MORMOT%\static" MormotBridgeDemo.dpr || goto :fail
+pushd "%ROOT%demos\MormotBridgeDemo" && "%DCC%" -B %NS% -U"%MORMOT%\src\core" -U"%MORMOT%\src\soa" -U"%MORMOT%\static" -NU"%BIN%\dcu_mormot_demo" -N0"%BIN%\dcu_mormot_demo" MormotBridgeDemo.dpr || goto :fail
 popd
 goto :mormot_done
 :skip_mormot_w32

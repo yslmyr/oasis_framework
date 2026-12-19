@@ -67,7 +67,7 @@ Oasis brings Cordis's core design ideas to Delphi:
 
 | Phase | Scope | Status |
 |---|---|---|
-| MVP | `Oasis.Core` + `Oasis.Hosting` (in-process loader + `THost`) | **Done** — covered by core suite (`140/140`), demo runs |
+| MVP | `Oasis.Core` + `Oasis.Hosting` (in-process loader + `THost`) | **Done** — covered by core suite (`141/141`), demo runs |
 | Phase 2 | `Oasis.Otl` — async `Parallel`/`SerialAsync` via OTL | **Done** — `9/9` tests, async demo runs |
 | Phase 3 | `Oasis.Bpl` — dynamic BPL loading | **Done** — `7/7` BPL tests, sample BPL loads, demo runs |
 | Phase 4 | `Context.Reload` hot-reload | **Done** — tests |
@@ -77,8 +77,8 @@ Oasis brings Cordis's core design ideas to Delphi:
 | Hardening | Apply-failure visibility (`FailedPlugins` + `EV_HOST_PLUGIN_FAILED`); `{$RUNONLY}` runtime packages + one-click Win32/Win64 `build.cmd` + Linux64 17-unit clean compile | **Done** |
 | Roadmap 3 | `Oasis.UI` — `IUIInvoker` (`Queue`/`Sync`) main-thread marshaling bridge (RTL-only, VCL/FMX-agnostic) | **Done** — tests |
 | Roadmap 4b | Config env layers (base + override) + typed readers (`Int`/`Bool`/`Float`) | **Done** — tests |
-| Parity | `bail` dispatch (first truthy wins); strongly-typed `TOasisEvent<TPayload>`; `Fiber.State` machine (`PluginState`) | **Done** — covered by core suite (`140/140`) |
-| IoC/DI | `[Inject]` field injection (`IPluginActivator`); factory lifetimes; mORMot2 bridge (`Oasis.Mormot`, optional) | **Done** — `140/140` core tests (`+9/9` OTL, `+7/7` BPL, `+10/10` mORMot when mormot2 present; `32/32` Showroom; `12/12` SuiteHost) |
+| Parity | `bail` dispatch (first truthy wins); strongly-typed `TOasisEvent<TPayload>`; `Fiber.State` machine (`PluginState`) | **Done** — covered by core suite (`141/141`) |
+| IoC/DI | `[Inject]` field injection (`IPluginActivator`); factory lifetimes; mORMot2 bridge (`Oasis.Mormot`, optional) | **Done** — `141/141` core tests (`+9/9` OTL, `+7/7` BPL, `+10/10` mORMot when mormot2 present; `32/32` Showroom; `12/12` SuiteHost) |
 | Future | — | — |
 
 ## Requirements
@@ -111,7 +111,7 @@ src/
 build.cmd          one-click Win32 build/test/demo + isolated Win64 smoke script
 Oasis.groupproj    RAD Studio IDE project group + per-package/test .dproj files
 samples/BplPlugin/ (phase 3) a sample BPL plugin (.dpk/.pas) + shared contract
-tests/             DUnitX core/hosting unit tests (Oasis.Tests.dpr — 140/140, OTL-free)
+tests/             DUnitX core/hosting unit tests (Oasis.Tests.dpr — 141/141, OTL-free)
                    + OasisBench.dpr micro-benchmark
 tests/otl/         OTL test runner (Oasis.Otl.Tests.dpr — 9/9, needs OmniThreadLibrary)
 tests/bpl/         BPL loader test suite (ProbePlugin.dpk + Oasis.Bpl.Tests.dpr — 7/7,
@@ -157,7 +157,7 @@ docs/superpowers/  design spec + implementation plan
 **One click** (builds runtime packages + runs all Win32 test suites, demos, and isolated Win64 smoke):
 
 ```bash
-build.cmd        # expect: ALL GREEN (Win32 & Win64: Oasis.Tests 140/140,
+build.cmd        # expect: ALL GREEN (Win32 & Win64: Oasis.Tests 141/141,
                  #  Oasis.Otl.Tests 9/9, Oasis.Bpl.Tests 7/7, Oasis.Mormot.Tests 10/10;
                  #  Showroom 32/32; SuiteHost 12/12; HostApp /selftest + BplDemo;
                  #  OTL and mORMot2 steps auto-SKIP cleanly when absent)
@@ -168,11 +168,18 @@ The Delphi 13 toolchain is used directly (`dcc32` / `dcc64` / `dcclinux64`). Fro
 ```bash
 # tests (DUnitX console runner) — from tests/
 dcc32 -B -U"<BDS>\source\DunitX" Oasis.Tests.dpr
-Oasis.Tests.exe            # expect: Tests Passed: 140, Failed: 0, Errored: 0
+Oasis.Tests.exe            # expect: Tests Passed: 141, Failed: 0, Errored: 0
 
 # demo — from demos/ConsoleDemo/
 dcc32 -B ConsoleDemo.dpr
 ConsoleDemo.exe            # expect: "OasisDemo is running." / Pending: 0 / Failed: 0
+
+# Linux64 cross-compile (all 17 non-Windows src/ units; object-only, no sysroot link)
+dcclinux64 -B -NSSystem;Posix ^
+  -U"<repo>/src/Oasis.Core" -U"<repo>/src/Oasis.Hosting" ^
+  -U"<repo>/src/Oasis.Bpl" -U"<repo>/src/Oasis.UI" ^
+  -U"<repo>/src/Oasis.Mormot" -U"<mormot2>/src/core" ^
+  -NU"<tmp>" -N0"<tmp>" src/<UnitFolder>/<Unit>.pas
 ```
 
 **Phase 2 (async, needs OmniThreadLibrary)** — add OTL to the search path and the

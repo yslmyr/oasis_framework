@@ -273,6 +273,7 @@ var
   LName, LStatus: string;
   LPending, LFailed: TArray<string>;
   LState: TFiberState;
+  LHasState: Boolean;
   LItem: TListItem;
   J: Integer;
 begin
@@ -287,27 +288,45 @@ begin
       if LName.StartsWith('bpl:') then
       begin
         if SameText(LName, 'bpl:VclBplPlugin.bpl') then
-          LState := FHost.PluginState('vcl-bpl')
+        begin
+          LState := FHost.PluginState('vcl-bpl');
+          LHasState := True;
+        end
         else
+        begin
           LState := fsActive;
+          LHasState := False;
+        end;
         for J := 0 to Length(LPending) - 1 do
           if SameText(LName, LPending[J]) or LName.EndsWith(':' + LPending[J]) then
+          begin
             LState := fsPending;
+            LHasState := True;
+          end;
         for J := 0 to Length(LFailed) - 1 do
           if SameText(LName, LFailed[J]) or LName.EndsWith(':' + LFailed[J]) then
+          begin
             LState := fsFailed;
+            LHasState := True;
+          end;
       end
       else
+      begin
         LState := FHost.PluginState(LName);
-      case LState of
-        fsPending:   LStatus := 'PENDING (dep gone)';
-        fsLoading:   LStatus := 'loading';
-        fsActive:    LStatus := 'active';
-        fsUnloading: LStatus := 'unloading';
-        fsFailed:    LStatus := 'FAILED';
-      else
-        LStatus := 'disposed';
+        LHasState := True;
       end;
+      if not LHasState then
+        LStatus := 'loaded'
+      else
+        case LState of
+          fsPending:   LStatus := 'PENDING (dep gone)';
+          fsLoading:   LStatus := 'loading';
+          fsActive:    LStatus := 'active';
+          fsUnloading: LStatus := 'unloading';
+          fsFailed:    LStatus := 'FAILED';
+        else
+          LStatus := 'disposed';
+        end;
       LItem := FList.Items.Add;
       LItem.Caption := LName;
       LItem.SubItems.Add(LStatus);

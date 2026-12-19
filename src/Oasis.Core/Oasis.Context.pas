@@ -56,7 +56,9 @@ type
 
     procedure Effect(AEffect: TEffectFn);
 
-    { Mount a class plugin on this (shared) context under a fresh fiber. }
+    { Mount a class plugin on this (shared) context under a fresh fiber.
+      Note: mounts issued during full Reload's teardown-drain phase are
+      suppressed (bounded single-pass drain, no infinite remount loop). }
     procedure Plugin(APlugin: IPlugin); overload;
     { Mount a closure plugin (no deps, no name metadata). }
     procedure Plugin(const AName: string; AFn: TProc<IContext>); overload;
