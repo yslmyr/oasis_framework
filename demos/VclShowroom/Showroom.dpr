@@ -36,20 +36,28 @@ begin
   if FindCmdLineSwitch('selftest', True) then
   begin
     { headless: never allow a modal error dialog to hang the run }
+    LForm := nil;
     try
-      Application.CreateForm(TShowroomForm, LForm);
-      LForm.RunSelfTest(LReport);
-      if GSelfTestFailures = 0 then Halt(0) else Halt(2);
-    except
-      on E: Exception do
-      begin
-        TFile.WriteAllText(LReport,
-          'EXCEPTION during init/selftest: ' + E.ClassName + ': ' + E.Message + #13#10 +
-          E.StackTrace);
-        Halt(3);
+      try
+        Application.CreateForm(TShowroomForm, LForm);
+        LForm.RunSelfTest(LReport);
+        if GSelfTestFailures = 0 then ExitCode := 0 else ExitCode := 2;
+      except
+        on E: Exception do
+        begin
+          TFile.WriteAllText(LReport,
+            'EXCEPTION during init/selftest: ' + E.ClassName + ': ' + E.Message + #13#10 +
+            E.StackTrace);
+          ExitCode := 3;
+        end;
       end;
+    finally
+      FreeAndNil(LForm);
     end;
+  end
+  else
+  begin
+    Application.CreateForm(TShowroomForm, LForm);
+    Application.Run;
   end;
-  Application.CreateForm(TShowroomForm, LForm);
-  Application.Run;
 end.

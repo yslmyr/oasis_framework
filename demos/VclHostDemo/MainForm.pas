@@ -25,6 +25,11 @@ uses
 
 type
   TMainForm = class(TForm)
+  private type
+    TViewEntry = record
+      View: IPluginView;
+      Sheet: TTabSheet;
+    end;
   private
     FHost: THost;
     FList: TListView;
@@ -32,6 +37,7 @@ type
     FLog: TMemo;
     FToolbar: TPanel;
     FMounted: TList<string>;
+    FViews: TList<TViewEntry>;
     procedure BuildUi;
     procedure Log(const AMsg: string);
     procedure RefreshList;
@@ -69,14 +75,6 @@ type
     procedure Remove(AView: IPluginView);
   end;
 
-  TViewEntry = record
-    View: IPluginView;
-    Sheet: TTabSheet;
-  end;
-
-var
-  GViews: TList<TViewEntry>;
-
 { TViewHostImpl }
 
 constructor TViewHostImpl.Create(AForm: TMainForm);
@@ -103,7 +101,7 @@ var
 begin
   inherited CreateNew(AOwner);
   GMainForm := Self;
-  GViews := TList<TViewEntry>.Create;
+  FViews := TList<TViewEntry>.Create;
   FMounted := TList<string>.Create;
   BuildUi;
 
@@ -138,7 +136,7 @@ destructor TMainForm.Destroy;
 begin
   FHost.Free;
   FMounted.Free;
-  GViews.Free;
+  FViews.Free;
   inherited Destroy;
 end;
 
@@ -223,7 +221,7 @@ begin
   LDlg := TOpenDialog.Create(nil);
   try
     LDlg.Filter := 'BPL plugins|*.bpl';
-    LDlg.InitialDir := ExtractFilePath(ParamStr(0)) + '..\..\samples\\VclBplPlugin';
+    LDlg.InitialDir := ExtractFilePath(ParamStr(0)) + '..\..\samples\VclBplPlugin';
     if LDlg.Execute then
     begin
       FHost.Mount('bpl:' + LDlg.FileName);
@@ -274,6 +272,7 @@ var
   I: Integer;
   LName, LStatus: string;
   LPending, LFailed: TArray<string>;
+  LState: TFiberState;
   LItem: TListItem;
   J: Integer;
 begin
@@ -285,13 +284,30 @@ begin
     for I := 0 to FMounted.Count - 1 do
     begin
       LName := FMounted[I];
-      LStatus := 'active';
-      for J := 0 to Length(LPending) - 1 do
-        if SameText(LName, LPending[J]) or LName.EndsWith(':' + LPending[J]) then
-          LStatus := 'PENDING (dep gone)';
-      for J := 0 to Length(LFailed) - 1 do
-        if SameText(LName, LFailed[J]) or LName.EndsWith(':' + LFailed[J]) then
-          LStatus := 'FAILED';
+      if LName.StartsWith('bpl:') then
+      begin
+        if SameText(LName, 'bpl:VclBplPlugin.bpl') then
+          LState := FHost.PluginState('vcl-bpl')
+        else
+          LState := fsActive;
+        for J := 0 to Length(LPending) - 1 do
+          if SameText(LName, LPending[J]) or LName.EndsWith(':' + LPending[J]) then
+            LState := fsPending;
+        for J := 0 to Length(LFailed) - 1 do
+          if SameText(LName, LFailed[J]) or LName.EndsWith(':' + LFailed[J]) then
+            LState := fsFailed;
+      end
+      else
+        LState := FHost.PluginState(LName);
+      case LState of
+        fsPending:   LStatus := 'PENDING (dep gone)';
+        fsLoading:   LStatus := 'loading';
+        fsActive:    LStatus := 'active';
+        fsUnloading: LStatus := 'unloading';
+        fsFailed:    LStatus := 'FAILED';
+      else
+        LStatus := 'disposed';
+      end;
       LItem := FList.Items.Add;
       LItem.Caption := LName;
       LItem.SubItems.Add(LStatus);
@@ -315,7 +331,7 @@ begin
   LEntry.Sheet.PageControl := FPages;
   LEntry.Sheet.Caption := AView.Caption;
   AView.CreateView(LEntry.Sheet).Parent := LEntry.Sheet;
-  GViews.Add(LEntry);
+  FViews.Add(LEntry);
   Log('view added: ' + AView.Caption);
   RefreshList;
 end;
@@ -324,12 +340,12 @@ procedure TMainForm.RemoveView(AView: IPluginView);
 var
   I: Integer;
 begin
-  for I := GViews.Count - 1 downto 0 do
-    if GViews[I].View = AView then
+  for I := FViews.Count - 1 downto 0 do
+    if FViews[I].View = AView then
     begin
       Log('view removed: ' + AView.Caption);
-      GViews[I].Sheet.Free;   { frees the plugin's controls with it }
-      GViews.Delete(I);
+      FViews[I].Sheet.Free;   { frees the plugin's controls with it }
+      FViews.Delete(I);
     end;
   RefreshList;
 end;
@@ -345,8 +361,11 @@ begin
   except
     { never let a failure pop a modal dialog in headless runs }
     on E: Exception do
+    begin
       TFile.AppendAllText(LOut, 'EXCEPTION: ' + E.ClassName + ': ' + E.Message + sLineBreak +
         'END' + sLineBreak);
+      ExitCode := 1;
+    end;
   end;
   Application.Terminate;
 end;
@@ -355,6 +374,16 @@ procedure TMainForm.SelfTestBody(const AOut: string);
 var
   LBplPath: string;
   I: Integer;
+
+  procedure AssertCheck(ACond: Boolean; const AMsg: string);
+  begin
+    if not ACond then
+    begin
+      ExitCode := 1;
+      TFile.AppendAllText(AOut, 'FAIL: ' + AMsg + sLineBreak);
+    end;
+  end;
+
 begin
   { automated end-to-end verification (no user interaction):
     mount in-proc plugins + the BPL plugin, watch the cascade remove the
@@ -365,7 +394,7 @@ begin
   TFile.AppendAllText(AOut, 'mounted-inproc' + sLineBreak);
 
   LBplPath := ExpandFileName(ExtractFilePath(ParamStr(0)) +
-    '..\..\samples\\VclBplPlugin\\VclBplPlugin.bpl');
+    '..\..\samples\VclBplPlugin\VclBplPlugin.bpl');
   if FileExists(LBplPath) then
   begin
     FHost.Mount('bpl:' + LBplPath);
@@ -383,21 +412,27 @@ begin
 
   if FHost.Root.Services.Has(IAppSettings) then
     TFile.AppendAllText(AOut, 'settings-service:present;' + sLineBreak);
-  TFile.AppendAllText(AOut, 'views:' + GViews.Count.ToString + ';' + sLineBreak);
+  TFile.AppendAllText(AOut, 'views:' + FViews.Count.ToString + ';' + sLineBreak);
+  AssertCheck(FHost.Root.Services.Has(IAppSettings), 'settings-service must be present');
+  AssertCheck(FViews.Count = 4, 'expected 4 views after mount, got ' + FViews.Count.ToString);
 
   { cascade: removing Settings deactivates Greet (pending) and drops its tab }
   FHost.Root.Unload('settings');
   Sleep(100);
   Application.ProcessMessages;
   TFile.AppendAllText(AOut, 'after-unload:pending=' + Length(FHost.PendingPlugins).ToString +
-    ',views=' + GViews.Count.ToString + ';' + sLineBreak);
+    ',views=' + FViews.Count.ToString + ';' + sLineBreak);
+  AssertCheck((Length(FHost.PendingPlugins) = 1) and (FViews.Count = 2),
+    'expected pending=1 and views=2 after unloading settings');
 
   { provider returns -> consumer re-activates, tab comes back }
   FHost.Mount(TSettingsPlugin.Create);
   Sleep(100);
   Application.ProcessMessages;
   TFile.AppendAllText(AOut, 'after-remount:pending=' + Length(FHost.PendingPlugins).ToString +
-    ',views=' + GViews.Count.ToString + ';' + sLineBreak);
+    ',views=' + FViews.Count.ToString + ';' + sLineBreak);
+  AssertCheck((Length(FHost.PendingPlugins) = 0) and (FViews.Count = 4),
+    'expected pending=0 and views=4 after remounting settings');
 
   TFile.AppendAllText(AOut, 'END' + sLineBreak);
   Application.Terminate;

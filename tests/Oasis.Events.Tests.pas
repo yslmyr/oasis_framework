@@ -45,6 +45,9 @@ type
 
     [Test]
     procedure Waterfall_Cross_Thread_Next_While_Running_And_After_Return_Is_Safe_NoOp;
+
+    [Test]
+    procedure On_NilHandler_Raises_EOasisError;
   end;
 
 implementation
@@ -426,6 +429,31 @@ begin
   Assert.AreEqual(1, LSecondCount);
   LStashed := nil;
   LScope.Dispose;
+end;
+
+procedure TEventsTests.On_NilHandler_Raises_EOasisError;
+var
+  LScope: IEffectScope;
+  LBus: IEventBus;
+begin
+  LScope := TEffectScope.Create;
+  try
+    LBus := TEventBus.Create(LScope, nil);
+    Assert.WillRaise(
+      procedure begin LBus.On('e', TEventHandler(nil)); end,
+      EOasisError);
+    Assert.WillRaise(
+      procedure begin LBus.OnWaterfall('w', TWaterfallHandler(nil)); end,
+      EOasisError);
+    Assert.WillRaise(
+      procedure begin LBus.OnBail('b', TBailHandler(nil)); end,
+      EOasisError);
+    Assert.WillRaise(
+      procedure begin LBus.OnValue('v', TValueHandler(nil)); end,
+      EOasisError);
+  finally
+    LScope.Dispose;
+  end;
 end;
 
 initialization

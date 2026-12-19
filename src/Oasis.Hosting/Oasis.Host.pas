@@ -234,6 +234,9 @@ begin
   finally
     FLock.Leave;
   end;
+  { Caller contract (NEW-5): callers must invoke THost.Shutdown on the owning
+    thread before Destroy so UnregisterHost removes the host before any queued
+    PumpMainThread callback can observe a half-destroyed instance. }
   for LHost in LSnap do
     if IsLive(LHost) then
       LHost.Reconcile;
@@ -266,6 +269,10 @@ begin
     end);
 end;
 
+{ Caller contract (NEW-5): invoke THost.Shutdown on the owning thread before
+  Destroy; ShutdownInternal(False) here is a fallback safety net only (skipping
+  CheckOwnerThread and swallowing teardown exceptions) and cannot replace an
+  explicit Shutdown when background threads or queued reconciles are active. }
 destructor THost.Destroy;
 begin
   try
@@ -822,6 +829,9 @@ begin
   end;
   if LNeedReconcile then
     Reconcile;
+  { Caller contract (NEW-4): FStarted := True is committed before
+    EV_HOST_STARTED is emitted; an exception raised by an EV_HOST_STARTED
+    listener propagates to the caller without rolling back the started state. }
   FRoot.Events.Emit(EV_HOST_STARTED, []);
 end;
 

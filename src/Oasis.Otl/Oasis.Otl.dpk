@@ -4,6 +4,7 @@
   (phase 2). Bundles the OTL units Oasis.OtlEvents needs. }
 
 {$ALIGN 8}
+{$RUNONLY}
 
 requires
   rtl,

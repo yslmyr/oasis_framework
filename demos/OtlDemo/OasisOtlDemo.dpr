@@ -9,7 +9,7 @@
 
 uses
   System.SysUtils, System.SyncObjs, System.Generics.Collections,
-  System.Classes, Winapi.Windows,
+  System.Classes,
   Oasis.Types in '..\..\src\Oasis.Core\Oasis.Types.pas',
   Oasis.Errors in '..\..\src\Oasis.Core\Oasis.Errors.pas',
   Oasis.Spin in '..\..\src\Oasis.Core\Oasis.Spin.pas',

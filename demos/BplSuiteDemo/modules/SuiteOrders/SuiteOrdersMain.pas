@@ -19,6 +19,7 @@ uses
 type
   TSuiteOrdersPlugin = class(TOasisPlugin, ISuiteView)
   strict private
+    [Inject] FShell: IShellHost;
     [Inject] FSettings: ISuiteSettings;
     FRegistry: IServiceRegistry;   { set in Apply; owned ref released with the plugin }
     FLog: TListBox;
@@ -77,7 +78,7 @@ var
   LShell: IShellHost;
   LSelf: ISuiteView;
 begin
-  LShell := Ctx.Services.Get(IShellHost) as IShellHost;
+  LShell := FShell;
   LSelf := Self;
   LShell.AddView(LSelf);
   Ctx.Effects.AddCleanup(procedure begin LShell.RemoveView(LSelf); end);

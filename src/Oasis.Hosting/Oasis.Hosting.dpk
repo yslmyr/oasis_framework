@@ -3,6 +3,7 @@
 { Oasis framework runtime package - host/loader/config layer. }
 
 {$ALIGN 8}
+{$RUNONLY}
 
 requires
   rtl,

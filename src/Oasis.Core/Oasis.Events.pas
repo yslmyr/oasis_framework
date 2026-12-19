@@ -263,6 +263,8 @@ function TEventBus.On(const AEvent: TEventKey;
 var
   LListener: TListener;
 begin
+  if not Assigned(AHandler) then
+    raise EOasisError.Create('Event handler cannot be nil');
   LListener := Default(TListener);
   LListener.Kind := lkEmit;
   LListener.Emit := AHandler;
@@ -274,6 +276,8 @@ function TEventBus.OnWaterfall(const AEvent: TEventKey;
 var
   LListener: TListener;
 begin
+  if not Assigned(AHandler) then
+    raise EOasisError.Create('Waterfall handler cannot be nil');
   LListener := Default(TListener);
   LListener.Kind := lkWaterfall;
   LListener.Waterfall := AHandler;
@@ -285,6 +289,8 @@ function TEventBus.OnBail(const AEvent: TEventKey;
 var
   LListener: TListener;
 begin
+  if not Assigned(AHandler) then
+    raise EOasisError.Create('Bail handler cannot be nil');
   LListener := Default(TListener);
   LListener.Kind := lkBail;
   LListener.Bail := AHandler;
@@ -296,6 +302,8 @@ function TEventBus.OnValue(const AEvent: TEventKey;
 var
   LListener: TListener;
 begin
+  if not Assigned(AHandler) then
+    raise EOasisError.Create('Value handler cannot be nil');
   LListener := Default(TListener);
   LListener.Kind := lkValue;
   LListener.Value := AHandler;

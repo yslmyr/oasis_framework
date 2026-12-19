@@ -128,9 +128,16 @@ end;
 
 destructor TEffectScope.Destroy;
 begin
-  Dispose;
-  FEntries.Free;
-  inherited Destroy;
+  try
+    try
+      Dispose;
+    except
+      on EOasisDisposeError do ;
+    end;
+  finally
+    FEntries.Free;
+    inherited Destroy;
+  end;
 end;
 
 function TEffectScope.IsActive: Boolean;

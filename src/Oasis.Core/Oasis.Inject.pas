@@ -252,25 +252,33 @@ class procedure TOasisInjector.Populate(APlugin: TObject;
   const ARegistry: IServiceRegistry);
 var
   Fields: TArray<TInjectFieldInfo>;
-  I: Integer;
+  I, LWritten, J: Integer;
   LInst, LConv: IInterface;
 begin
   if APlugin = nil then
     Exit;
   Fields := TInjectClassCache.FieldsFor(APlugin.ClassType);
-  for I := 0 to Length(Fields) - 1 do
-  begin
-    if not ARegistry.Resolve(Fields[I].Guid, LInst) then
-      raise EOasisInjectError.CreateFmt(
-        'Inject failed: service %s not found for %s.%s',
-        [GUIDToString(Fields[I].Guid), APlugin.ClassType.ClassName, Fields[I].Name]);
-    if not Supports(LInst, Fields[I].Guid, LConv) then
-      raise EOasisInjectError.CreateFmt(
-        'Inject failed: instance does not implement %s (%s.%s)',
-        [GUIDToString(Fields[I].Guid), APlugin.ClassType.ClassName, Fields[I].Name]);
-    { verified recipe (spec A.3): refcounted offset write }
-    PIInterface(PByte(APlugin) + Fields[I].Offset)^ := LConv;
-    LConv := nil;   { the field owns the reference now }
+  LWritten := 0;
+  try
+    for I := 0 to Length(Fields) - 1 do
+    begin
+      if not ARegistry.Resolve(Fields[I].Guid, LInst) then
+        raise EOasisInjectError.CreateFmt(
+          'Inject failed: service %s not found for %s.%s',
+          [GUIDToString(Fields[I].Guid), APlugin.ClassType.ClassName, Fields[I].Name]);
+      if not Supports(LInst, Fields[I].Guid, LConv) then
+        raise EOasisInjectError.CreateFmt(
+          'Inject failed: instance does not implement %s (%s.%s)',
+          [GUIDToString(Fields[I].Guid), APlugin.ClassType.ClassName, Fields[I].Name]);
+      { verified recipe (spec A.3): refcounted offset write }
+      PIInterface(PByte(APlugin) + Fields[I].Offset)^ := LConv;
+      LConv := nil;   { the field owns the reference now }
+      Inc(LWritten);
+    end;
+  except
+    for J := 0 to LWritten - 1 do
+      PIInterface(PByte(APlugin) + Fields[J].Offset)^ := nil;
+    raise;
   end;
 end;
 
@@ -329,10 +337,22 @@ end;
 class function TOasisDI.TryNeed<T>(const ARegistry: IServiceRegistry;
   out AService: T): Boolean;
 var
+  LInfo: PTypeInfo;
+  LData: PTypeData;
   LInst: IInterface;
   LGuid: TGUID;
 begin
-  LGuid := GetTypeData(TypeInfo(T)).Guid;
+  AService := Default(T);
+  if ARegistry = nil then
+    raise EOasisInjectError.Create('TOasisDI.TryNeed: service registry cannot be nil');
+  LInfo := TypeInfo(T);
+  if (LInfo = nil) or (LInfo^.Kind <> tkInterface) then
+    raise EOasisInjectError.Create('TOasisDI.TryNeed<T>: T must be an interface type');
+  LData := GetTypeData(LInfo);
+  if not (ifHasGuid in LData^.IntfFlags) then
+    raise EOasisInjectError.CreateFmt(
+      'TOasisDI.TryNeed<%s>: interface type has no GUID', [GetTypeName(LInfo)]);
+  LGuid := LData^.Guid;
   if not ARegistry.Resolve(LGuid, LInst) then
     Exit(False);
   Result := Supports(LInst, LGuid, AService);

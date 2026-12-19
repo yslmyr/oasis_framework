@@ -120,6 +120,7 @@ type
     FChildren: TList<IContext>;
     FActiveFiber: IEffectScope;
     FDisposed: Boolean;
+    FTeardownDraining: Boolean;
     FOnPluginFailed: TPluginFailedEvent;
     procedure CheckOwnerThread;
     procedure DetachChild(const AChild: IContext);
@@ -299,6 +300,8 @@ begin
   CheckOwnerThread;
   if FDisposed then
     raise EOasisError.Create('Cannot mount plugin on a disposed context');
+  if FTeardownDraining then
+    Exit;
   LFiber := TEffectScope.Create;
   LEntry.Name := AName;
   LEntry.Apply := AApply;
@@ -522,6 +525,8 @@ var
   I: Integer;
   LEntry: TPluginEntry;
   LErrors: TOasisErrorBag;
+  LNew: TList<IEffectScope>;
+  LPrevDraining: Boolean;
 begin
   CheckOwnerThread;
   if FDisposed then
@@ -545,7 +550,31 @@ begin
         on E: Exception do
           LErrors.Add(E);
       end;
-    FPlugins.Clear;
+    LPrevDraining := FTeardownDraining;
+    FTeardownDraining := True;
+    try
+      LNew := TList<IEffectScope>.Create;
+      try
+        for I := 0 to FPlugins.Count - 1 do
+          if (FPlugins[I].State <> fsUnloading) and (FPlugins[I].Fiber <> nil) then
+          begin
+            FPlugins.List[I].State := fsUnloading;
+            LNew.Add(FPlugins[I].Fiber);
+          end;
+        for I := LNew.Count - 1 downto 0 do
+          try
+            LNew[I].Dispose;
+          except
+            on E: Exception do
+              LErrors.Add(E);
+          end;
+      finally
+        LNew.Free;
+      end;
+      FPlugins.Clear;
+    finally
+      FTeardownDraining := LPrevDraining;
+    end;
     { 2. tear down context-level effects (this also removes ALL event listeners,
       since On() registered their auto-unsubscribe here) }
     try
@@ -581,7 +610,7 @@ begin
   Result := False;
   if FDisposed then
     Exit;
-  for I := 0 to FPlugins.Count - 1 do
+  for I := FPlugins.Count - 1 downto 0 do
     if SameText(FPlugins[I].Name, AName) then
     begin
       if FPlugins[I].State = fsUnloading then
@@ -602,7 +631,13 @@ begin
           try
             LEntry.Fiber.Dispose;
           except
-            on EOasisDisposeError do ;
+            on E: EOasisDisposeError do
+              if Assigned(FOnPluginFailed) then
+                try
+                  FOnPluginFailed(LEntry.Name, E.Message);
+                except
+                  on Exception do ;   { fault-isolation observer must not abort teardown/remount }
+                end;
           end;
         finally
           LIdx := FindPluginByFiber(LEntry.Fiber);
@@ -625,7 +660,7 @@ begin
   Result := False;
   if FDisposed then
     Exit;
-  for I := 0 to FPlugins.Count - 1 do
+  for I := FPlugins.Count - 1 downto 0 do
     if SameText(FPlugins[I].Name, AName) then
     begin
       if FPlugins[I].State = fsUnloading then
@@ -644,7 +679,13 @@ begin
           try
             LEntry.Fiber.Dispose;
           except
-            on EOasisDisposeError do ;
+            on E: EOasisDisposeError do
+              if Assigned(FOnPluginFailed) then
+                try
+                  FOnPluginFailed(LEntry.Name, E.Message);
+                except
+                  on Exception do ;   { fault-isolation observer must not abort teardown/remount }
+                end;
           end;
         finally
           LIdx := FindPluginByFiber(LEntry.Fiber);

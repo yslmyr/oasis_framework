@@ -33,6 +33,9 @@ type
 
     [Test]
     procedure OnAsync_Without_Scope_Returns_Working_Idempotent_Disposer;
+
+    [Test]
+    procedure OnAsync_NilHandler_Raises_EOasisError;
   end;
 
 implementation
@@ -136,14 +139,11 @@ begin
   LRan := False;
   LScope := TEffectScope.Create;
   LBus := TAsyncEventBus.Create(LScope, nil);   // viewed as the sync interface
-  try
-    Assert.IsTrue(Supports(LBus, IAsyncEventBus), 'async bus must be QI-able to IAsyncEventBus');
-    LBus.On('sync', procedure(const A: array of const) begin LRan := True; end);
-    LBus.Emit('sync', []);
-    Assert.IsTrue(LRan, 'synchronous On/Emit must still work (inherited)');
-    LScope.Dispose;
-  finally
-  end;
+  Assert.IsTrue(Supports(LBus, IAsyncEventBus), 'async bus must be QI-able to IAsyncEventBus');
+  LBus.On('sync', procedure(const A: array of const) begin LRan := True; end);
+  LBus.Emit('sync', []);
+  Assert.IsTrue(LRan, 'synchronous On/Emit must still work (inherited)');
+  LScope.Dispose;
 end;
 
 procedure TOtlEventsTests.Context_Uses_AsyncEventBus_When_Registered;
@@ -235,6 +235,22 @@ begin
     Assert.AreEqual(1, LCount);
   finally
     LLock.Free;
+  end;
+end;
+
+procedure TOtlEventsTests.OnAsync_NilHandler_Raises_EOasisError;
+var
+  LScope: IEffectScope;
+  LBus: IAsyncEventBus;
+begin
+  LScope := TEffectScope.Create;
+  try
+    LBus := TAsyncEventBus.Create(LScope, nil);
+    Assert.WillRaise(
+      procedure begin LBus.OnAsync('e', TAsyncEventHandler(nil)); end,
+      EOasisError);
+  finally
+    LScope.Dispose;
   end;
 end;
 

@@ -3,6 +3,7 @@
 { Oasis framework runtime package - core (zero third-party dependencies). }
 
 {$ALIGN 8}
+{$RUNONLY}
 
 requires
   rtl;

@@ -3,6 +3,7 @@
 { Oasis framework runtime package - BPL plugin loader (phase 3). }
 
 {$ALIGN 8}
+{$RUNONLY}
 
 requires
   rtl,

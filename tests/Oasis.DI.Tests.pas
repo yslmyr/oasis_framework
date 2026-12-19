@@ -57,6 +57,12 @@ type
     function HasDerived: Boolean;
   end;
 
+  TTwoFieldConsumer = class(TObject)
+  public
+    [Oasis.Inject.Inject] FFirst: IGreetService;
+    [Oasis.Inject.Inject] FSecond: IOtherService;
+  end;
+
   { RTTI-only fixture fields: the injector writes them via TRttiField.Offset,
     the compiler never sees a use - silence H2219 for this block. }
   {$HINTS OFF}
@@ -186,6 +192,8 @@ type
     [Test] procedure Populate_Instance_Not_Supporting_Interface_Raises;
     [Test] procedure Need_Returns_Typed_Instance;
     [Test] procedure Need_Missing_Raises_And_TryNeed_False;
+    [Test] procedure Populate_PartialFailure_RollsBackEarlierFields;
+    [Test] procedure TryNeed_InvalidArgs_Raises_And_Unregistered_ReturnsFalse;
     [Test] procedure Shadow_InjectAttribute_Raises_CrossPackage_Diagnostic;
   end;
 
@@ -360,6 +368,60 @@ begin
   Assert.WillRaise(
     procedure var X: IGreetService; begin X := TOasisDI.Need<IGreetService>(R); end,
     EOasisServiceNotFound);
+end;
+
+procedure TInjectorTests.Populate_PartialFailure_RollsBackEarlierFields;
+var
+  R: IServiceRegistry;
+  LObj: TTwoFieldConsumer;
+  LRaised: Boolean;
+  LMsg: string;
+begin
+  R := TServiceRegistry.Create(nil);
+  R.Register(IGreetService, TGreetServiceImpl.Create);
+  LObj := TTwoFieldConsumer.Create;
+  try
+    LRaised := False;
+    LMsg := '';
+    try
+      TOasisInjector.Populate(LObj, R);
+    except
+      on E: EOasisInjectError do
+      begin
+        LRaised := True;
+        LMsg := E.Message;
+      end;
+    end;
+    Assert.IsTrue(LRaised, 'Populate must raise EOasisInjectError when second field is missing');
+    Assert.AreEqual<Integer>(0, Integer(Pos('Cross-package', LMsg)));
+    Assert.IsTrue(Pos('FSecond', LMsg) > 0, 'Expected FSecond in error message, got: ' + LMsg);
+    Assert.IsNull(LObj.FFirst);
+    Assert.IsNull(LObj.FSecond);
+  finally
+    LObj.Free;
+  end;
+end;
+
+procedure TInjectorTests.TryNeed_InvalidArgs_Raises_And_Unregistered_ReturnsFalse;
+var
+  R: IServiceRegistry;
+  LGreet: IGreetService;
+  LInt: Integer;
+  LGuidless: IGuidlessService;
+begin
+  R := TServiceRegistry.Create(nil);
+  Assert.IsFalse(TOasisDI.TryNeed<IGreetService>(R, LGreet));
+  Assert.IsNull(LGreet);
+
+  Assert.WillRaise(
+    procedure begin TOasisDI.TryNeed<IGreetService>(nil, LGreet); end,
+    EOasisInjectError);
+  Assert.WillRaise(
+    procedure begin TOasisDI.TryNeed<Integer>(R, LInt); end,
+    EOasisInjectError);
+  Assert.WillRaise(
+    procedure begin TOasisDI.TryNeed<IGuidlessService>(R, LGuidless); end,
+    EOasisInjectError);
 end;
 
 { MergePlugin / ManualOnlyPlugin }

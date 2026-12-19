@@ -4,7 +4,7 @@ interface
 
 uses
   DUnitX.TestFramework, System.SysUtils, System.Classes, System.SyncObjs,
-  Oasis.Errors, Oasis.Services, Oasis.Inject;
+  Oasis.Errors, Oasis.Effects, Oasis.Services, Oasis.Inject;
 
 type
   ICounter = interface
@@ -49,6 +49,15 @@ type
 
     [Test]
     procedure Injector_InvalidateModule_Clears_Cached_Class;
+
+    [Test]
+    procedure RegisterFactory_And_RegisterTransient_Nil_Raises;
+
+    [Test]
+    procedure RegisterEntry_InactiveOwner_Aborts_Without_EventInversion;
+
+    [Test]
+    procedure BuildGuarded_Wraps_PlainException_As_EOasisServiceFactoryError;
   end;
 
 implementation
@@ -281,6 +290,59 @@ begin
     LObj.Free;
   end;
 end;
+
+procedure TServicesTests.RegisterFactory_And_RegisterTransient_Nil_Raises;
+var
+  R: IServiceRegistry;
+begin
+  R := TServiceRegistry.Create(nil);
+  Assert.WillRaise(
+    procedure begin R.RegisterFactory(ICounter, nil); end,
+    EOasisServiceFactoryError);
+  Assert.WillRaise(
+    procedure begin R.RegisterTransient(ICounter, nil); end,
+    EOasisServiceFactoryError);
+end;
+
+procedure TServicesTests.RegisterEntry_InactiveOwner_Aborts_Without_EventInversion;
+var
+  R: IServiceRegistry;
+  LScope: IEffectScope;
+  LAdded, LRemoved: Integer;
+begin
+  LAdded := 0;
+  LRemoved := 0;
+  R := TServiceRegistry.Create(nil);
+  R.SetOnServiceAdded(procedure(const AGUID: TGUID) begin Inc(LAdded); end);
+  R.SetOnServiceRemoved(procedure(const AGUID: TGUID) begin Inc(LRemoved); end);
+  LScope := TEffectScope.Create;
+  LScope.Dispose;
+  R.SetOwnerScope(LScope);
+  R.Register(ICounter, TCounter.Create(1));
+  R.SetOwnerScope(nil);
+  Assert.IsFalse(R.Has(ICounter));
+  Assert.AreEqual<Integer>(0, LAdded);
+  Assert.AreEqual<Integer>(0, LRemoved);
+end;
+
+procedure TServicesTests.BuildGuarded_Wraps_PlainException_As_EOasisServiceFactoryError;
+var
+  RObj: TServiceRegistry;
+  Reg: IServiceRegistry;
+begin
+  RObj := TServiceRegistry.Create(nil);
+  Reg := RObj;
+  RObj.RegisterFactory(ICounter,
+    function: IInterface
+    begin
+      raise Exception.Create('plain-boom');
+    end);
+  Assert.WillRaise(
+    procedure begin RObj.Get(ICounter); end,
+    EOasisServiceFactoryError);
+  Assert.IsTrue(Reg.Has(ICounter));
+end;
+
 initialization
   TDUnitX.RegisterTestFixture(TServicesTests);
 

@@ -4,6 +4,7 @@
   RTL-only (System.Classes), serves both VCL and FMX hosts. }
 
 {$ALIGN 8}
+{$RUNONLY}
 
 requires
   rtl,

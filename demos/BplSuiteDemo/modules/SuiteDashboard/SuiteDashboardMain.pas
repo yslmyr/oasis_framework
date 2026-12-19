@@ -22,6 +22,7 @@ uses
 type
   TSuiteDashboardPlugin = class(TOasisPlugin, ISuiteView, ISuiteDashboardState)
   strict private
+    [Inject] FShell: IShellHost;
     [Inject] FClock: ISuiteClock;
     [Inject] FSettings: ISuiteSettings;
     FClockLabel: TLabel;
@@ -60,7 +61,7 @@ var
   LShell: IShellHost;
   LSelf: ISuiteView;
 begin
-  LShell := Ctx.Services.Get(IShellHost) as IShellHost;
+  LShell := FShell;
   LSelf := Self;
   LShell.AddView(LSelf);
   Ctx.Effects.AddCleanup(procedure begin LShell.RemoveView(LSelf); end);

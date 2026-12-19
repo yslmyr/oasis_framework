@@ -13,7 +13,8 @@
 requires
   rtl,
   vcl,
-  Oasis.Core;
+  Oasis.Core,
+  Oasis.Bpl;
 
 contains
   VclPluginContract,

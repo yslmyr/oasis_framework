@@ -213,6 +213,8 @@ var
   LListener: TAsyncListener;
   LUnsub: TDisposer;
 begin
+  if not Assigned(AHandler) then
+    raise EOasisError.Create('Async event handler cannot be nil');
   LSelf := Self;   // refcounted keep-alive (cycle broken by owner scope Dispose)
   LEvent := AEvent;
   LListener.Token := 0;
@@ -286,10 +288,11 @@ begin
     end;
     Result := LFutures.Count;
   finally
-    { FIX-09: TOmniFuture<T>.Destroy (OtlParallel.pas:5099-5123) only signals
-      Terminate without waiting for the worker thread. If an exception aborts
-      the launch or join loop early, force every already-created future to
-      finish before freeing LFutures so no worker outlives this call. }
+    { FIX-09: In this OTL revision TOmniFuture<T>.Destroy -> IOmniTaskControl.Terminate
+      (maxWait_ms = INFINITE, OtlTaskControl.pas:553, 3746-3763) does wait for the
+      worker, but explicitly joining unfinished futures via .Value avoids relying on
+      an undocumented destructor side-effect while consuming future exceptions before
+      LFutures.Free. }
     for LFut in LFutures do
       if (LFut <> nil) and (not LFut.IsDone) then
         try

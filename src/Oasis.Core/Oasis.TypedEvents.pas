@@ -25,7 +25,7 @@ interface
 
 uses
   System.SysUtils, System.Rtti,
-  Oasis.Types, Oasis.Events;
+  Oasis.Types, Oasis.Errors, Oasis.Events;
 
 type
   TOasisEvent<TPayload> = record
@@ -55,6 +55,10 @@ function TOasisEvent<TPayload>.Subscribe(ABus: IEventBus;
 var
   LName: TEventKey;
 begin
+  if ABus = nil then
+    raise EOasisError.Create('Event bus cannot be nil');
+  if not Assigned(AHandler) then
+    raise EOasisError.Create('Typed event handler cannot be nil');
   LName := FName;
   Result := ABus.OnValue(LName,
     procedure(const AValue: TValue)
@@ -66,6 +70,8 @@ end;
 procedure TOasisEvent<TPayload>.Emit(ABus: IEventBus;
   const APayload: TPayload);
 begin
+  if ABus = nil then
+    raise EOasisError.Create('Event bus cannot be nil');
   ABus.EmitValue(FName, TValue.From<TPayload>(APayload));
 end;
 

@@ -43,6 +43,7 @@ var
   GMain: TThreadID;
   GDone: Integer;
   GLock: TCriticalSection;
+  GThreads: TArray<TThread>;
 
 { Per-iteration closure factory: parameters are captured by value per call. }
 function MakeRender(const AName: string; APercent: Integer): TProc;
@@ -71,6 +72,7 @@ var
   LInvoker: IUIInvoker;
   LName: string;
   LThread: TThread;
+  LIdx: Integer;
 begin
   LInvoker := Ctx.Services.Get(IUIInvoker) as IUIInvoker;
   LName := FName;
@@ -86,6 +88,19 @@ begin
       begin
         Sleep(30);   { pretend to download }
         LInvoker.Queue(MakeRender(LName, I * 33));
+      end;
+    end);
+  LThread.FreeOnTerminate := False;
+  LIdx := Length(GThreads);
+  SetLength(GThreads, LIdx + 1);
+  GThreads[LIdx] := LThread;
+  Ctx.Effects.AddCleanup(
+    procedure
+    begin
+      if GThreads[LIdx] <> nil then
+      begin
+        GThreads[LIdx].WaitFor;
+        FreeAndNil(GThreads[LIdx]);
       end;
     end);
   LThread.Start;
@@ -115,16 +130,23 @@ begin
       Sleep(5);
     end;
 
-    { CreateAnonymousThread workers free themselves (FreeOnTerminate=True
-      internally), so: give them a moment to finish their last Queue calls,
-      drain the queue, then let them self-free before shutdown. }
-    Sleep(100);
+    { Deterministically wait for every worker thread to exit and free it,
+      then drain remaining queued renders before teardown. }
+    for I := 0 to High(GThreads) do
+      if GThreads[I] <> nil then
+      begin
+        GThreads[I].WaitFor;
+        FreeAndNil(GThreads[I]);
+      end;
     CheckSynchronize;
-    Sleep(50);
 
     Writeln('--- all downloads rendered on the main thread: ', GDone, '/3 done ---');
     Ctx.Dispose;
+    Ctx := nil;
   finally
+    if Ctx <> nil then
+      Ctx.Dispose;
+    CheckSynchronize;
     GLock.Free;
   end;
 end.

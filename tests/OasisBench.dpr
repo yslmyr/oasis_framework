@@ -9,7 +9,7 @@
   Same code compiles before and after the change; identical flags both runs. }
 
 uses
-  System.SysUtils, System.Diagnostics,
+  System.SysUtils, System.Math, System.Diagnostics,
   Oasis.Types in '..\src\Oasis.Core\Oasis.Types.pas',
   Oasis.Spin in '..\src\Oasis.Core\Oasis.Spin.pas',
   Oasis.Errors in '..\src\Oasis.Core\Oasis.Errors.pas',
@@ -36,7 +36,7 @@ var
 procedure Report(const AName: string; AN, AElapMs: Int64);
 begin
   Writeln(Format('%-22s %10d ops in %6d ms  -> %10.0f ops/s',
-    [AName, AN, AElapMs, AN / (AElapMs / 1000.0)]));
+    [AName, AN, AElapMs, AN / (Max(AElapMs, Int64(1)) / 1000.0)]));
 end;
 
 { TBench }
@@ -62,6 +62,7 @@ begin
     LBus.Emit('bench', []);
   LSw.Stop;
   GCounter := GCounter + LCount;
+  LScope.Dispose;
   Report('Emit (1 listener)', N, LSw.ElapsedMilliseconds);
 end;
 
@@ -78,6 +79,7 @@ begin
   for I := 1 to N do
     LBus.Emit('nobody-listening', []);
   LSw.Stop;
+  LScope.Dispose;
   Report('Emit (0 listeners)', N, LSw.ElapsedMilliseconds);
 end;
 
@@ -118,10 +120,12 @@ begin
       end);
   LSw.Stop;
   GCounter := GCounter + LCount;
+  LScope.Dispose;
   Report('On (distinct keys)', N, LSw.ElapsedMilliseconds);
 end;
 
 begin
+  ReportMemoryLeaksOnShutdown := True;
   TBench.Emit1(2000000);
   TBench.Emit0(2000000);
   TBench.ResolveHit(2000000);

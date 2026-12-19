@@ -40,6 +40,8 @@ type
     [Test]
     procedure TypedEvent_AutoUnsubOnScopeDispose;
 
+    [Test]
+    procedure TypedEvent_NilBus_Or_NilHandler_Raises_EOasisError;
     { #3 fiber state machine }
     [Test]
     procedure PluginState_Lifecycle_Active_Failed_Disposed;
@@ -444,6 +446,39 @@ begin
   LScope.Dispose;               { auto-unsubscribe via the underlying bus }
   LMove.Emit(LBus, 2);          { nobody listening }
   Assert.AreEqual(1, LCount);
+end;
+
+procedure TParityTests.TypedEvent_NilBus_Or_NilHandler_Raises_EOasisError;
+var
+  LScope: IEffectScope;
+  LBus: IEventBus;
+  LEvt: TOasisEvent<Integer>;
+begin
+  LEvt := TOasisEvent<Integer>.Create('typed/nil');
+  LScope := TEffectScope.Create;
+  try
+    LBus := TEventBus.Create(LScope, nil);
+    Assert.WillRaise(
+      procedure
+      begin
+        LEvt.Subscribe(nil, procedure(N: Integer) begin end);
+      end,
+      EOasisError);
+    Assert.WillRaise(
+      procedure
+      begin
+        LEvt.Subscribe(LBus, TProc<Integer>(nil));
+      end,
+      EOasisError);
+    Assert.WillRaise(
+      procedure
+      begin
+        LEvt.Emit(nil, 42);
+      end,
+      EOasisError);
+  finally
+    LScope.Dispose;
+  end;
 end;
 
 { TParityTests - fiber state machine }

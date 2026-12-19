@@ -1110,7 +1110,7 @@ var
   LFork: IContext;
   LGBadge, LFBadge: string;
   LRes: TValue;
-  LDeadline: Cardinal;
+  LStart: Cardinal;
 begin
   GSelfTestFailures := 0;
   FSelReport := TStringList.Create;
@@ -1229,8 +1229,8 @@ begin
     FActiveJob := TJobThread.Create(FHost.Root);
     FActiveJob.OnTerminate := ThreadDone;
     FActiveJob.Start;
-    LDeadline := GetTickCount + 6000;
-    while (not FJobDoneFlag) and (GetTickCount < LDeadline) do
+    LStart := GetTickCount;
+    while (not FJobDoneFlag) and (Cardinal(GetTickCount - LStart) < Cardinal(6000)) do
     begin
       Sleep(40);
       CheckSynchronize;

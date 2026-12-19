@@ -140,7 +140,8 @@ begin
     LConsumer := TNamedPlugin.Create('needs-config');
     LConsumer.AddInject(IOasisConfig);
     Host.Mount(LConsumer);
-    Host.Mount(TJsonConfigPlugin.Create('Z:\no\such\file.json'));
+    Host.Mount(TJsonConfigPlugin.Create(
+      TPath.Combine(TPath.GetTempPath, 'oasis_nonexistent_config_test.json')));
     Host.Start;
     Assert.IsFalse(Host.Root.Services.Has(IOasisConfig));
     Assert.AreEqual<Integer>(1, Integer(Length(Host.FailedPlugins)));

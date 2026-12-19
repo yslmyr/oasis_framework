@@ -321,13 +321,13 @@ end;
 
 procedure TSuiteMainForm.Pump(AMs: Integer);
 var
-  LStop: Cardinal;
+  LStart: Cardinal;
 begin
-  LStop := GetTickCount + Cardinal(AMs);
+  LStart := GetTickCount;
   repeat
     Application.ProcessMessages;
     Sleep(25);
-  until GetTickCount >= LStop;
+  until Cardinal(GetTickCount - LStart) >= Cardinal(AMs);
 end;
 
 procedure TSuiteMainForm.RefreshList;

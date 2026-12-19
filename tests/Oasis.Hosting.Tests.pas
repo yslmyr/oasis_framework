@@ -97,6 +97,9 @@ type
 
     [Test]
     procedure Mount_WindowsDrivePath_RoutesToFirstLoader;
+
+    [Test]
+    procedure Host_Root_Reload_ProviderAndConsumer_ReappliesOnceWithoutDuplicates;
   end;
 
 implementation
@@ -1304,6 +1307,83 @@ begin
     end;
   finally
     LSources.Free;
+  end;
+end;
+
+type
+  TReloadCountingProvider = class(TOasisPlugin)
+  strict private
+    FCount: PInteger;
+  public
+    constructor Create(const AName: string; ACount: PInteger);
+    procedure Apply(const Ctx: IContext); override;
+  end;
+
+  TReloadCountingConsumer = class(TOasisPlugin)
+  strict private
+    FCount: PInteger;
+  public
+    constructor Create(const AName: string; ACount: PInteger);
+    procedure Apply(const Ctx: IContext); override;
+  end;
+
+constructor TReloadCountingProvider.Create(const AName: string; ACount: PInteger);
+begin
+  inherited Create(AName);
+  FCount := ACount;
+end;
+
+procedure TReloadCountingProvider.Apply(const Ctx: IContext);
+begin
+  Inc(FCount^);
+  Ctx.Services.Register(IGreeter, TGreeterImpl.Create);
+end;
+
+constructor TReloadCountingConsumer.Create(const AName: string; ACount: PInteger);
+begin
+  inherited Create(AName);
+  FCount := ACount;
+  AddInject(IGreeter);
+end;
+
+procedure TReloadCountingConsumer.Apply(const Ctx: IContext);
+begin
+  Inc(FCount^);
+  Assert.IsTrue(Ctx.Services.Has(IGreeter));
+end;
+
+procedure THostTests.Host_Root_Reload_ProviderAndConsumer_ReappliesOnceWithoutDuplicates;
+var
+  Host: THost;
+  LProvApplies, LConsApplies: Integer;
+begin
+  LProvApplies := 0;
+  LConsApplies := 0;
+  Host := THost.Create;
+  try
+    Host.Mount(TReloadCountingProvider.Create('prov', @LProvApplies));
+    Host.Mount(TReloadCountingConsumer.Create('cons', @LConsApplies));
+    Host.Start;
+    Assert.AreEqual<Integer>(1, LProvApplies);
+    Assert.AreEqual<Integer>(1, LConsApplies);
+    Assert.AreEqual<Integer>(0, Integer(Length(Host.PendingPlugins)));
+    Assert.AreEqual(fsActive, Host.PluginState('prov'));
+    Assert.AreEqual(fsActive, Host.PluginState('cons'));
+
+    Host.Root.Reload;
+    Assert.AreEqual<Integer>(2, LProvApplies);
+    Assert.AreEqual<Integer>(2, LConsApplies);
+    Assert.AreEqual<Integer>(0, Integer(Length(Host.PendingPlugins)));
+    Assert.AreEqual(fsActive, Host.PluginState('prov'));
+    Assert.AreEqual(fsActive, Host.PluginState('cons'));
+
+    Assert.IsTrue(Host.Root.Unload('cons'));
+    Assert.AreEqual(fsDisposed, Host.PluginState('cons'));
+    Assert.IsTrue(Host.Root.Unload('prov'));
+    Assert.AreEqual(fsDisposed, Host.PluginState('prov'));
+    Host.Shutdown;
+  finally
+    Host.Free;
   end;
 end;
 

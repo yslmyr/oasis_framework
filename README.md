@@ -51,10 +51,12 @@ Oasis brings Cordis's core design ideas to Delphi:
   to mORMot-side DI. Constraint (spec §3.4/N4): a field-injected plugin
   instance must be mounted at most once.
 - **Config** — `TJsonConfigPlugin` registers an `IOasisConfig` service
-  (`disabled` flag + per-plugin values); `Host.TryMount` skips disabled plugins
-  (cordis.yml semantics, JSON edition). Optional **env layers** merge overrides
-  on top of the base config (`Create(path, 'production')`); typed readers
-  `Int`/`Bool`/`Float` fall back to defaults on missing/unparseable values.
+  (`disabled` flag + per-plugin values) and accepts an optional plugin name
+  parameter `AName` (default `'json-config'`); `Host.TryMount` skips disabled
+  plugins (cordis.yml semantics, JSON edition). Optional **env layers** merge
+  overrides on top of the base config (`Create(path, 'production')`); typed
+  readers `Int`/`Bool`/`Float` fall back to defaults on missing/unparseable
+  values.
 - **UI marshaling** — `Oasis.UI` (optional package): `TUIInvokerPlugin`
   registers an `IUIInvoker` service with `Queue`/`Sync` closures marshaled to
   the mounting (main) thread. RTL-only implementation (`TThread.Queue/
@@ -65,18 +67,18 @@ Oasis brings Cordis's core design ideas to Delphi:
 
 | Phase | Scope | Status |
 |---|---|---|
-| MVP | `Oasis.Core` + `Oasis.Hosting` (in-process loader + `THost`) | **Done** — 25/25 tests, demo runs |
-| Phase 2 | `Oasis.Otl` — async `Parallel`/`SerialAsync` via OTL | **Done** — 6/6 tests, async demo runs |
-| Phase 3 | `Oasis.Bpl` — dynamic BPL loading | **Done** — sample BPL loads, demo runs |
+| MVP | `Oasis.Core` + `Oasis.Hosting` (in-process loader + `THost`) | **Done** — covered by core suite (`140/140`), demo runs |
+| Phase 2 | `Oasis.Otl` — async `Parallel`/`SerialAsync` via OTL | **Done** — `9/9` tests, async demo runs |
+| Phase 3 | `Oasis.Bpl` — dynamic BPL loading | **Done** — `7/7` BPL tests, sample BPL loads, demo runs |
 | Phase 4 | `Context.Reload` hot-reload | **Done** — tests |
 | Roadmap 1 | per-plugin `Reload(name)` / `Unload(name)`, fiber-owned listeners | **Done** — tests |
 | Roadmap 2 | dependency deactivation cascade (`Unregister`/`OnServiceRemoved`) | **Done** — tests |
-| Roadmap 4 | JSON config plugin + `Host.TryMount` (`disabled` support) | **Done** — tests |
-| Hardening | Apply-failure visibility (`FailedPlugins` + `EV_HOST_PLUGIN_FAILED`); runtime packages (`Oasis.Core/.Hosting/.Otl/.Bpl/.UI.dpk`) + one-click `build.cmd` | **Done** |
+| Roadmap 4 | JSON config plugin (`AName` default `'json-config'`) + `Host.TryMount` | **Done** — tests |
+| Hardening | Apply-failure visibility (`FailedPlugins` + `EV_HOST_PLUGIN_FAILED`); `{$RUNONLY}` runtime packages + one-click Win32/Win64 `build.cmd` + Linux64 17-unit clean compile | **Done** |
 | Roadmap 3 | `Oasis.UI` — `IUIInvoker` (`Queue`/`Sync`) main-thread marshaling bridge (RTL-only, VCL/FMX-agnostic) | **Done** — tests |
 | Roadmap 4b | Config env layers (base + override) + typed readers (`Int`/`Bool`/`Float`) | **Done** — tests |
-| Parity | `bail` dispatch (first truthy wins); strongly-typed `On<TPayload>`; `Fiber.State` machine (`PluginState`) | **Done** — 44/44 tests |
-| IoC/DI | `[Inject]` field injection (`IPluginActivator`); factory lifetimes; mORMot2 bridge (`Oasis.Mormot`, optional) | **Done** — 118/118 tests (+8/8 OTL, +9/9 mormot runner when mormot2 present) |
+| Parity | `bail` dispatch (first truthy wins); strongly-typed `TOasisEvent<TPayload>`; `Fiber.State` machine (`PluginState`) | **Done** — covered by core suite (`140/140`) |
+| IoC/DI | `[Inject]` field injection (`IPluginActivator`); factory lifetimes; mORMot2 bridge (`Oasis.Mormot`, optional) | **Done** — `140/140` core tests (`+9/9` OTL, `+7/7` BPL, `+10/10` mORMot when mormot2 present; `32/32` Showroom; `12/12` SuiteHost) |
 | Future | — | — |
 
 ## Requirements
@@ -88,22 +90,33 @@ Oasis brings Cordis's core design ideas to Delphi:
 
 ```
 src/
-  Oasis.Core/      zero-dependency core: Types, Errors, Effects, Services,
-                   Events, Context (IContext+IPlugin+TContext), Plugin base
-                   + Oasis.Core.dpk (runtime package)
+  Oasis.Core/      zero-dependency core: Types, Errors, Oasis.Spin (spinlocks),
+                   Oasis.TypedEvents (TOasisEvent<TPayload>), Effects, Services,
+                   Events, Context (IContext+IPlugin+TContext), Oasis.Inject
+                   ([Inject] DI + TOasisDI), Plugin base
+                   + Oasis.Core.dpk ({$RUNONLY} runtime package)
   Oasis.Hosting/   IPluginLoader + TInProcPluginLoader, THost, Oasis.Config
-                   (JSON config plugin + TryMount) + Oasis.Hosting.dpk
+                   (JSON config plugin + TryMount)
+                   + Oasis.Hosting.dpk ({$RUNONLY} runtime package)
   Oasis.Otl/       (phase 2) IAsyncEventBus + TAsyncEventBus — Parallel/SerialAsync
-                   via OmniThreadLibrary; inherits TEventBus + Oasis.Otl.dpk
+                   via OmniThreadLibrary; inherits TEventBus
+                   + Oasis.Otl.dpk ({$RUNONLY} runtime package)
   Oasis.Bpl/       (phase 3) TBplPluginLoader + IOasisPluginFactory contract
-                   + Oasis.Bpl.dpk
+                   + Oasis.Bpl.dpk ({$RUNONLY} runtime package)
   Oasis.UI/        (roadmap 3) IUIInvoker + TUIInvokerPlugin — main-thread
-                   marshaling (Queue/Sync), RTL-only + Oasis.UI.dpk
-build.cmd          one-click build & test script (packages -> bin\)
+                   marshaling (Queue/Sync), RTL-only
+                   + Oasis.UI.dpk ({$RUNONLY} runtime package)
+  Oasis.Mormot/    optional mORMot2 DI bridge (Oasis.Mormot.pas — TMormotServicesPlugin
+                   + TOasisResolver, uses-only boundary)
+build.cmd          one-click Win32 build/test/demo + isolated Win64 smoke script
 Oasis.groupproj    RAD Studio IDE project group + per-package/test .dproj files
 samples/BplPlugin/ (phase 3) a sample BPL plugin (.dpk/.pas) + shared contract
-tests/             DUnitX unit tests (Oasis.Tests.dpr — Core/Hosting, OTL-free)
-tests/otl/         OTL test runner (Oasis.Otl.Tests.dpr — needs OmniThreadLibrary)
+tests/             DUnitX core/hosting unit tests (Oasis.Tests.dpr — 140/140, OTL-free)
+                   + OasisBench.dpr micro-benchmark
+tests/otl/         OTL test runner (Oasis.Otl.Tests.dpr — 9/9, needs OmniThreadLibrary)
+tests/bpl/         BPL loader test suite (ProbePlugin.dpk + Oasis.Bpl.Tests.dpr — 7/7,
+                   runtime-package linked)
+tests/mormot/      mORMot2 bridge test runner (Oasis.Mormot.Tests.dpr — 10/10, needs mormot2)
 demos/ConsoleDemo/ 3-plugin dependency chain + lifecycle event (OTL-free)
 demos/OtlDemo/     async Parallel demo (needs OmniThreadLibrary)
 demos/BplDemo/     dynamic BPL-loading demo (needs rtl.bpl on PATH; writes bpldemo_out.txt)
@@ -141,19 +154,21 @@ docs/superpowers/  design spec + implementation plan
 
 ## Build & run
 
-**One click** (builds runtime packages + runs both test suites + builds all demos):
+**One click** (builds runtime packages + runs all Win32 test suites, demos, and isolated Win64 smoke):
 
 ```bash
-build.cmd        # expect: ALL GREEN (118/118 + 8/8 + 32/32; BPL suite 12/12;
-                 #  mormot runner 9/9 + bridge demo when mormot2 present, else SKIP)
+build.cmd        # expect: ALL GREEN (Win32 & Win64: Oasis.Tests 140/140,
+                 #  Oasis.Otl.Tests 9/9, Oasis.Bpl.Tests 7/7, Oasis.Mormot.Tests 10/10;
+                 #  Showroom 32/32; SuiteHost 12/12; HostApp /selftest + BplDemo;
+                 #  OTL and mORMot2 steps auto-SKIP cleanly when absent)
 ```
 
-The Delphi 13 toolchain is used directly (`dcc32`). From the respective folder:
+The Delphi 13 toolchain is used directly (`dcc32` / `dcc64` / `dcclinux64`). From the respective folder:
 
 ```bash
 # tests (DUnitX console runner) — from tests/
 dcc32 -B -U"<BDS>\source\DunitX" Oasis.Tests.dpr
-Oasis.Tests.exe            # expect: Tests Passed: 118, Failed: 0, Errored: 0
+Oasis.Tests.exe            # expect: Tests Passed: 140, Failed: 0, Errored: 0
 
 # demo — from demos/ConsoleDemo/
 dcc32 -B ConsoleDemo.dpr
@@ -167,7 +182,7 @@ ConsoleDemo.exe            # expect: "OasisDemo is running." / Pending: 0 / Fail
 # OTL tests — from tests/otl/  (OTL at D:\code\awesome-pascal\OmniThreadLibrary)
 dcc32 -B -NSWinapi;System;System.Win;Vcl \
   -U"<DUnitX>" -U"<OTL>" -U"<OTL>\src" Oasis.Otl.Tests.dpr
-Oasis.Otl.Tests.exe        # expect: Tests Passed: 8
+Oasis.Otl.Tests.exe        # expect: Tests Passed: 9
 
 # async demo — from demos/OtlDemo/
 dcc32 -B -NSWinapi;System;System.Win;Vcl -U"<OTL>" -U"<OTL>\src" OasisOtlDemo.dpr
@@ -179,10 +194,13 @@ OasisOtlDemo.exe           # expect: 5 listeners across 5 distinct worker thread
 with the BPL; `rtl.bpl` and the Oasis `.bpl`s must be on PATH at run time):
 
 ```bash
-# runtime packages first (produces .bpl/.dcp next to each .dpk or in bin/)
+# runtime packages first (produces .bpl/.dcp in bin/; all 5 core .dpk are {$RUNONLY})
 dcc32 -B -NSWinapi;System;System.Win;Vcl;System.Classes \
-  -U"<repo>/src/Oasis.Core" -E"<repo>/bin" src/Oasis.Core/Oasis.Core.dpk
-# ... likewise Oasis.Hosting.dpk and Oasis.Bpl.dpk (or just run build.cmd)
+  -U"<repo>/src/Oasis.Core" -LE"<repo>/bin" -LN"<repo>/bin" \
+  src/Oasis.Core/Oasis.Core.dpk
+# ... likewise Oasis.Hosting.dpk, Oasis.Otl.dpk, Oasis.Bpl.dpk, and Oasis.UI.dpk
+# (or just run build.cmd; note Oasis.Otl.dpk emits 10 known third-party W1033
+#  implicit-import warnings for OmniThreadLibrary units)
 
 # sample BPL — from samples/BplPlugin/ (requires Oasis.Core + Oasis.Bpl)
 dcc32 -B -NSWinapi;System;System.Win;Vcl;System.Classes \
@@ -208,7 +226,7 @@ dcc32 -B -NSWinapi;System;System.Win;Vcl;System.Classes \
   -U"<repo>/src/Oasis.Bpl" -U"<repo>/src/Oasis.UI" -U"<repo>/bin" \
   -U"<repo>/samples/VclBplPlugin" \
   -LUrtl -LUvcl -LUOasis.Core -LUOasis.Hosting -LUOasis.Bpl -LUOasis.UI HostApp.dpr
-# VCL BPL plugin (requires rtl + vcl + Oasis.Core + Oasis.Bpl packages)
+# VCL BPL plugin (requires rtl + vcl + Oasis.Core + Oasis.Bpl packages; 0 warnings)
 dcc32 -B -NSWinapi;System;System.Win;Vcl;System.Classes \
   -U"<repo>/src/Oasis.Core" -U"<repo>/src/Oasis.Hosting" \
   -U"<repo>/src/Oasis.Bpl" -U"<repo>/bin" -U. \
@@ -281,18 +299,27 @@ scope (and between a context and its fibers). They are broken by calling
 do this. Always dispose contexts/hosts; do not rely solely on interface
 refcounting to reclaim them.
 
-**Thread model:** runtime service lookups/registrations (`IServiceRegistry`),
-event dispatch/subscriptions (`IEventBus`/`IAsyncEventBus`), and effect scopes
-(`IEffectScope`) are thread-safe, whereas `TContext` and `THost` lifecycle
-mutations (`Plugin`, `Fork`, `Reload`, `Unload`, `Reconcile`, `Dispose`,
-`Mount`, `Start`, `Shutdown`) are bound to the thread that created them and
-raise `EOasisError` if invoked cross-thread. Off-thread `Services.Register` and
-`Services.Unregister` never fail pending plugins; once a main-thread `THost` is
-started, off-thread additions/removals automatically queue `THost.Reconcile`
-via `TThread.Queue` (requiring `CheckSynchronize` / app message loop, or an
-explicit `Host.Reconcile` call). `TContext` class-plugin activation is decoupled
-from `[Inject]` field injection via `IPluginActivator` (`TContext.SetPluginActivator`,
-populated automatically when `Oasis.Inject` is linked).
+**Thread model & deadlock red-line:** runtime service lookups/registrations
+(`IServiceRegistry`), event dispatch/subscriptions (`IEventBus`/`IAsyncEventBus`),
+and effect scopes (`IEffectScope`) are thread-safe, whereas `TContext` lifecycle
+methods (`Plugin`, `Fork`, `Dispose`, `Reload`, `Unload`, `PluginState`,
+`SetOnPluginFailed`) and `THost` lifecycle/query methods (`Use`, `Mount`,
+`TryMount`, `Unload`, `Reconcile`, `Start`, `Shutdown`, `PendingPlugins`,
+`FailedPlugins`, `PluginState`) have strict **owner-thread affinity** (bound to
+the thread that created them) and raise `EOasisError` if called cross-thread.
+Always call `THost.Shutdown` on the owning thread before `Destroy`. Off-thread
+`Services.Register` and `Services.Unregister` never fail pending plugins; once a
+main-thread `THost` is started, off-thread additions/removals automatically queue
+`THost.Reconcile` via `TThread.Queue` (requiring `CheckSynchronize` / app
+message loop, or an explicit `Host.Reconcile` call). **Deadlock red-line:**
+because `TAsyncEventBus.Parallel` and `SerialAsync` block the calling thread until
+all OTL futures finish, **never** call `IUIInvoker.Sync` (or
+`TThread.Synchronize`) from a worker/async listener while the main/UI thread is
+blocked inside `Parallel` or `SerialAsync` — that deadlocks immediately; use
+`IUIInvoker.Queue` instead (or invoke `Parallel`/`SerialAsync` from a background
+thread). `TContext` class-plugin activation is decoupled from `[Inject]` field
+injection via `IPluginActivator` (`TContext.SetPluginActivator`, populated
+automatically when `Oasis.Inject` is linked).
 
 ## Documentation
 

@@ -72,6 +72,15 @@ type
 
     [Test]
     procedure Fork_Dispose_Detaches_Child_From_LongLived_Parent;
+
+    [Test]
+    procedure Reload_All_SelfRemounting_Cleanup_Terminates_With_Single_Entry;
+
+    [Test]
+    procedure Reload_All_Disposes_Plugin_Mounted_During_Teardown;
+
+    [Test]
+    procedure Duplicate_Name_Reload_And_Unload_Target_Last_Matching_Entry;
   end;
 
 implementation
@@ -773,6 +782,130 @@ begin
   RunExceptionPathDetach;
   Assert.AreEqual<Integer>(0, TCountingContext.AliveCount,
     'disposed fork child must detach from parent even when cleanup raises');
+end;
+
+procedure TContextTests.Reload_All_SelfRemounting_Cleanup_Terminates_With_Single_Entry;
+var
+  Ctx: IContext;
+  LMountCount: Integer;
+  LAllowRemount: Boolean;
+  LApply: TProc<IContext>;
+begin
+  LMountCount := 0;
+  LAllowRemount := True;
+  Ctx := TContext.Create('root');
+  LApply :=
+    procedure(C: IContext)
+    begin
+      Inc(LMountCount);
+      C.Effects.AddCleanup(
+        procedure
+        begin
+          if LAllowRemount and (LMountCount < 50) then
+            C.Plugin('self', LApply);
+        end);
+    end;
+  try
+    Ctx.Plugin('self', LApply);
+    Assert.AreEqual<Integer>(1, LMountCount);
+    Ctx.Reload;
+    Assert.IsTrue(LMountCount <= 3,
+      'bounded teardown draining must prevent remount storm; MountCount=' + IntToStr(LMountCount));
+    Assert.AreEqual(fsActive, Ctx.PluginState('self'));
+    LAllowRemount := False;
+    Assert.IsTrue(Ctx.Unload('self'));
+    Assert.AreEqual(fsDisposed, Ctx.PluginState('self'));
+  finally
+    LAllowRemount := False;
+    if Ctx <> nil then
+      Ctx.Dispose;
+    LApply := nil;
+  end;
+end;
+
+procedure TContextTests.Reload_All_Disposes_Plugin_Mounted_During_Teardown;
+var
+  Ctx: IContext;
+  LBFiber: IEffectScope;
+  LBDisposed, LTriggered: Boolean;
+begin
+  LBFiber := nil;
+  LBDisposed := False;
+  LTriggered := False;
+  Ctx := TContext.Create('root');
+  try
+    Ctx.Plugin('a',
+      procedure(C: IContext)
+      begin
+        C.Effects.AddCleanup(
+          procedure
+          begin
+            if not LTriggered then
+            begin
+              LTriggered := True;
+              C.Plugin('b',
+                procedure(C2: IContext)
+                begin
+                  LBFiber := C2.Effects;
+                  C2.Effects.AddCleanup(
+                    procedure
+                    begin
+                      LBDisposed := True;
+                    end);
+                end);
+            end;
+          end);
+      end);
+    Ctx.Reload;
+    Assert.IsTrue(LBDisposed, 'plugin mounted during Reload teardown must be disposed');
+    Assert.IsNotNull(LBFiber);
+    Assert.IsFalse(LBFiber.IsActive, 'plugin B fiber must be inactive after Reload');
+  finally
+    LBFiber := nil;
+    Ctx.Dispose;
+  end;
+end;
+
+procedure TContextTests.Duplicate_Name_Reload_And_Unload_Target_Last_Matching_Entry;
+var
+  Ctx: IContext;
+  LFirstRuns, LFirstUnloads, LSecondRuns, LSecondUnloads: Integer;
+begin
+  LFirstRuns := 0;
+  LFirstUnloads := 0;
+  LSecondRuns := 0;
+  LSecondUnloads := 0;
+  Ctx := TContext.Create('root');
+  try
+    Ctx.Plugin('dup',
+      procedure(C: IContext)
+      begin
+        Inc(LFirstRuns);
+        C.Effects.AddCleanup(procedure begin Inc(LFirstUnloads); end);
+      end);
+    Ctx.Plugin('dup',
+      procedure(C: IContext)
+      begin
+        Inc(LSecondRuns);
+        C.Effects.AddCleanup(procedure begin Inc(LSecondUnloads); end);
+      end);
+    Assert.IsTrue(Ctx.Reload('dup'));
+    Assert.AreEqual<Integer>(1, LFirstRuns);
+    Assert.AreEqual<Integer>(0, LFirstUnloads);
+    Assert.AreEqual<Integer>(2, LSecondRuns);
+    Assert.AreEqual<Integer>(1, LSecondUnloads);
+
+    Assert.IsTrue(Ctx.Unload('dup'));
+    Assert.AreEqual<Integer>(0, LFirstUnloads);
+    Assert.AreEqual<Integer>(2, LSecondUnloads);
+    Assert.AreEqual(fsActive, Ctx.PluginState('dup'));
+
+    Assert.IsTrue(Ctx.Unload('dup'));
+    Assert.AreEqual<Integer>(1, LFirstUnloads);
+    Assert.AreEqual(fsDisposed, Ctx.PluginState('dup'));
+  finally
+    Ctx.Dispose;
+  end;
 end;
 
 initialization

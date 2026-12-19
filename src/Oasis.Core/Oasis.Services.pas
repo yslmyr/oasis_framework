@@ -129,7 +129,16 @@ begin
   FBuildStack.Frames[FBuildStack.Depth].Guid := AGUID;
   Inc(FBuildStack.Depth);
   try
-    Result := AFactory();   { NEVER called under the registry lock }
+    try
+      Result := AFactory();   { NEVER called under the registry lock }
+    except
+      on EOasisServiceFactoryError do
+        raise;
+      on E: Exception do
+        raise EOasisServiceFactoryError.CreateFmt(
+          'Service factory failed for %s: %s: %s',
+          [GUIDToString(AGUID), E.ClassName, E.Message]);
+    end;
   finally
     Dec(FBuildStack.Depth);
   end;
@@ -181,12 +190,14 @@ begin
   LThreadID := TThread.CurrentThread.ThreadID;
   FLock.EnterWrite;
   try
+    if (FThreadOwners.Count = 0) or not FThreadOwners.TryGetValue(LThreadID, LOwner) then
+      LOwner := FOwner;
+    if (LOwner <> nil) and (not LOwner.IsActive) then
+      Exit;
     Inc(FNextToken);
     LEntry := TServiceEntry.Make(AKind, FNextToken, AInstance, AFactory);
     FMap.AddOrSetValue(AGUID, LEntry);
     LAdded := FOnServiceAdded;
-    if (FThreadOwners.Count = 0) or not FThreadOwners.TryGetValue(LThreadID, LOwner) then
-      LOwner := FOwner;
   finally
     FLock.LeaveWrite;
   end;
@@ -215,12 +226,18 @@ end;
 procedure TServiceRegistry.RegisterFactory(const AGUID: TGUID;
   AFactory: TFunc<IInterface>);
 begin
+  if not Assigned(AFactory) then
+    raise EOasisServiceFactoryError.CreateFmt(
+      'Service factory cannot be nil for %s', [GUIDToString(AGUID)]);
   RegisterEntry(skLazySingleton, AGUID, nil, AFactory);
 end;
 
 procedure TServiceRegistry.RegisterTransient(const AGUID: TGUID;
   AFactory: TFunc<IInterface>);
 begin
+  if not Assigned(AFactory) then
+    raise EOasisServiceFactoryError.CreateFmt(
+      'Transient service factory cannot be nil for %s', [GUIDToString(AGUID)]);
   RegisterEntry(skTransient, AGUID, nil, AFactory);
 end;
 

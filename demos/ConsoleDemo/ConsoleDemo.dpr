@@ -4,9 +4,9 @@
 
 { Oasis MVP demo: three plugins in a deliberately wrong mount order.
   Config provides IConfig; Logger injects IConfig and provides ILogger; App
-  injects ILogger and listens for host/started. The Host's dependency
-  activation (pending queue + rescan-on-register) wires them up at runtime,
-  regardless of mount order. }
+  injects ILogger and IConfig and listens for host/started. The Host's
+  dependency activation (pending queue + rescan-on-register) wires them up at
+  runtime, regardless of mount order. }
 
 uses
   System.SysUtils,
@@ -93,6 +93,7 @@ constructor TAppPlugin.Create;
 begin
   inherited Create('app');
   AddInject(ILogger);
+  AddInject(IConfig);
 end;
 
 procedure TAppPlugin.Apply(const Ctx: IContext);
