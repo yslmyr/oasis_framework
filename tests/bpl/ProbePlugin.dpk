@@ -1,0 +1,14 @@
+﻿package ProbePlugin;
+
+{$ALIGN 8}
+{$RUNONLY}
+
+requires
+  rtl,
+  Oasis.Core,
+  Oasis.Bpl;
+
+contains
+  ProbePluginMain in 'ProbePluginMain.pas';
+
+end.

@@ -41,8 +41,13 @@ type
 
   { Base factory a BPL registers under OASIS_BPL_FACTORY_CLASS. Subclass and
     override CreatePlugin. TInterfacedPersistent is TPersistent-derived
-    (RegisterClass accepts it) and refcounted (the host holds it via the
-    IOasisPluginFactory interface). }
+    (RegisterClass accepts it), and without an owner it is NON-reference-counted
+    (_AddRef/_Release return -1): factory object lifetime is explicitly owned by
+    the host TBplPluginLoader slot and freed before UnloadPackage.
+    Contract: factory subclasses' parameterless constructors MUST remain visible
+    to default Delphi RTTI (do not suppress constructor RTTI via explicit RTTI
+    directives, otherwise FindZeroArgCtor falls back to TObject.Create and skips
+    subclass custom construction). }
   TOasisPluginFactory = class(TInterfacedPersistent, IOasisPluginFactory)
   public
     function CreatePlugin: IPlugin; virtual; abstract;

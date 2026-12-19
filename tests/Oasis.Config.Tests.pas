@@ -101,8 +101,8 @@ begin
       Host.Start;
       Assert.IsFalse(Host.TryMount(TNamedPlugin.Create('off-plugin')));
       Assert.IsTrue(Host.TryMount(TNamedPlugin.Create('on-plugin')));
-      Assert.AreEqual(0, Length(Host.PendingPlugins));
-      Assert.AreEqual(0, Length(Host.FailedPlugins));
+      Assert.AreEqual<Integer>(0, Integer(Length(Host.PendingPlugins)));
+      Assert.AreEqual<Integer>(0, Integer(Length(Host.FailedPlugins)));
     finally
       Host.Free;
     end;
@@ -131,10 +131,10 @@ begin
     Host.Mount(TJsonConfigPlugin.Create('Z:\no\such\file.json'));
     Host.Start;
     Assert.IsFalse(Host.Root.Services.Has(IOasisConfig));
-    Assert.AreEqual(1, Length(Host.FailedPlugins));
+    Assert.AreEqual<Integer>(1, Integer(Length(Host.FailedPlugins)));
     Assert.AreEqual('json-config', Host.FailedPlugins[0]);
     Assert.AreEqual(1, LFailEvent);
-    Assert.AreEqual(1, Length(Host.PendingPlugins));
+    Assert.AreEqual<Integer>(1, Integer(Length(Host.PendingPlugins)));
     Assert.AreEqual('needs-config', Host.PendingPlugins[0]);
   finally
     Host.Free;
@@ -291,7 +291,7 @@ begin
         Host.Mount(TJsonConfigPlugin.Create(LPath));
         Assert.AreEqual(1, LFailCount);
         Assert.AreEqual(fsFailed, Host.PluginState('json-config'));
-        Assert.AreEqual(1, Length(Host.FailedPlugins));
+        Assert.AreEqual<Integer>(1, Integer(Length(Host.FailedPlugins)));
         Assert.IsFalse(Host.Root.Services.Has(IOasisConfig));
       finally
         Host.Free;

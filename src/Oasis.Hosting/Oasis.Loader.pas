@@ -7,12 +7,20 @@
 interface
 
 uses
-  System.SysUtils, System.Generics.Collections,
+  System.SysUtils, System.Rtti, System.Generics.Collections,
   Oasis.Types, Oasis.Errors, Oasis.Context;
 
 type
   TPluginFactory = reference to function: IPlugin;
 
+  { Plugin loader contract.
+    Unload lifetime contract: before calling Unload(AFactory), callers must
+    ensure all references to objects created by the loaded module (including
+    BPL-backed plugins/services) are destroyed, explicitly including Delphi
+    compiler-generated hidden interface temporaries such as P := Factory() in
+    the same begin..end block as Unload. Isolate Factory() instantiation into
+    a helper procedure/function so temporaries are released before Unload
+    (THost.Unload guarantees this internally via DetachPlugin). }
   IPluginLoader = interface
     ['{F6A7B8C9-D0E1-4F2A-3B4C-5D6E7F809102}']
     function  Kind: string;
@@ -34,10 +42,12 @@ type
     procedure Unload(const AFactory: TPluginFactory);
   end;
 
+function FindZeroArgCtor(const AType: TRttiType): TRttiMethod;
+
 implementation
 
 uses
-  System.Rtti, System.TypInfo, System.Generics.Defaults;
+  System.TypInfo, System.Generics.Defaults;
 
 function FindZeroArgCtor(const AType: TRttiType): TRttiMethod;
 var

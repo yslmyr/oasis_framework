@@ -190,8 +190,11 @@ dcc32 -B -NSWinapi;System;System.Win;Vcl;System.Classes \
   -U"<repo>/src/Oasis.Hosting" -U"<repo>/bin" -U. SamplePlugin.dpk
 # -> SamplePlugin.bpl
 
-# host — from demos/BplDemo/  (note -LUrtl)
-dcc32 -B -NSWinapi;System;System.Win;Vcl;System.Classes -LUrtl BplDemo.dpr
+# host — from demos/BplDemo/  (note shared runtime packages -LUrtl..-LUOasis.Bpl)
+dcc32 -B -NSWinapi;System;System.Win;Vcl;System.Classes \
+  -U"<repo>/src/Oasis.Core" -U"<repo>/src/Oasis.Hosting" \
+  -U"<repo>/src/Oasis.Bpl" -U"<repo>/bin" \
+  -LUrtl -LUOasis.Core -LUOasis.Hosting -LUOasis.Bpl BplDemo.dpr
 BplDemo.exe                # writes bpldemo_out.txt: "Hello from BPL, world" / 0/0
 ```
 
@@ -199,12 +202,16 @@ BplDemo.exe                # writes bpldemo_out.txt: "Hello from BPL, world" / 0
 `build.cmd` (step `[+]`), or by hand:
 
 ```bash
-# host (uses rtl+vcl runtime packages; needs VclPluginContract on the path)
-dcc32 -B -NSWinapi;System;System.Win;Vcl -LUrtl -LUvcl \
-  -U"<repo>/samples/VclBplPlugin" HostApp.dpr
-# VCL BPL plugin (requires rtl + vcl + Oasis.Core packages)
-dcc32 -B -NSWinapi;System;System.Win;Vcl \
-  -U"<repo>/src/Oasis.Core" -U"<repo>/src/Oasis.Bpl" -U"<repo>/bin" -U. \
+# host (uses rtl+vcl+Oasis runtime packages; needs VclPluginContract on the path)
+dcc32 -B -NSWinapi;System;System.Win;Vcl;System.Classes \
+  -U"<repo>/src/Oasis.Core" -U"<repo>/src/Oasis.Hosting" \
+  -U"<repo>/src/Oasis.Bpl" -U"<repo>/src/Oasis.UI" -U"<repo>/bin" \
+  -U"<repo>/samples/VclBplPlugin" \
+  -LUrtl -LUvcl -LUOasis.Core -LUOasis.Hosting -LUOasis.Bpl -LUOasis.UI HostApp.dpr
+# VCL BPL plugin (requires rtl + vcl + Oasis.Core + Oasis.Bpl packages)
+dcc32 -B -NSWinapi;System;System.Win;Vcl;System.Classes \
+  -U"<repo>/src/Oasis.Core" -U"<repo>/src/Oasis.Hosting" \
+  -U"<repo>/src/Oasis.Bpl" -U"<repo>/bin" -U. \
   VclBplPlugin.dpk
 ```
 
@@ -220,7 +227,7 @@ after-remount:pending=0,views=4    <- Settings back: Greet re-activated, tab ret
 ```
 
 Run-time PATH needs `rtl370.bpl`, `vcl370.bpl` (RAD Studio `bin`) and
-`Oasis.Core.bpl` (repo `bin\`) — or copy them next to `HostApp.exe`.
+`Oasis.Core.bpl`, `Oasis.Hosting.bpl`, `Oasis.Bpl.bpl`, `Oasis.UI.bpl` (repo `bin\`) — or copy them next to `HostApp.exe`.
 
 ## A plugin in 30 seconds
 

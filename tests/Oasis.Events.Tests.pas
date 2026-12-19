@@ -65,7 +65,7 @@ begin
     LBus.On('e', procedure(const A: array of const) begin LOrder.Add('a'); end);
     LBus.On('e', procedure(const A: array of const) begin LOrder.Add('b'); end);
     LBus.Emit('e', []);
-    Assert.AreEqual(2, LOrder.Count);
+    Assert.AreEqual<Integer>(2, Integer(LOrder.Count));
     Assert.AreEqual('a', LOrder[0]);
     Assert.AreEqual('b', LOrder[1]);
     LScope.Dispose;

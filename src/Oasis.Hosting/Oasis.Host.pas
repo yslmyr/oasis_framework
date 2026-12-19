@@ -355,6 +355,9 @@ var
   LFailed: Boolean;
 begin
   LPos := Pos(':', ASource);
+  if (LPos = 2) and CharInSet(ASource[1], ['A'..'Z', 'a'..'z']) and
+     (Length(ASource) >= 3) and CharInSet(ASource[3], ['\', '/']) then
+    LPos := 0;
   if LPos > 0 then
   begin
     LKind := Copy(ASource, 1, LPos - 1);
@@ -440,6 +443,7 @@ var
   LSnap: TList<IPlugin>;
   I: Integer;
   LPlugin: IPlugin;
+  LReady: Boolean;
 begin
   { Snapshot under lock, then process OUTSIDE the lock: DoActivate may register
     services, which re-enters RescanPending via OnServiceAdded. Also avoid
@@ -458,7 +462,16 @@ begin
     for I := 0 to LSnap.Count - 1 do
     begin
       LPlugin := LSnap[I];
-      if DepsSatisfied(LPlugin) then
+      try
+        LReady := DepsSatisfied(LPlugin);
+      except
+        on E: Exception do
+        begin
+          RecordFailure(LPlugin.PluginName, E.Message, False);
+          Continue;
+        end;
+      end;
+      if LReady then
       begin
         try
           DoActivate(LPlugin);

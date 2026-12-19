@@ -139,7 +139,11 @@ begin
         HasAttr := False;
         for A in F.GetAttributes do
           if A is InjectAttribute then
-            HasAttr := True;
+            HasAttr := True
+          else if SameText(A.ClassName, 'InjectAttribute') then
+            raise EOasisInjectError.CreateFmt(
+              'Cross-package [Inject] attribute mismatch on %s.%s: host and BPL plugin must link Oasis.Core as a shared runtime package (-LUOasis.Core)',
+              [APluginClass.ClassName, F.Name]);
         if not HasAttr then
           Continue;
         if (F.FieldType = nil) or (F.FieldType.TypeKind <> tkInterface) then

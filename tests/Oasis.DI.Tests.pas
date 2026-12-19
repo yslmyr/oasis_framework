@@ -186,6 +186,7 @@ type
     [Test] procedure Populate_Instance_Not_Supporting_Interface_Raises;
     [Test] procedure Need_Returns_Typed_Instance;
     [Test] procedure Need_Missing_Raises_And_TryNeed_False;
+    [Test] procedure Shadow_InjectAttribute_Raises_CrossPackage_Diagnostic;
   end;
 
   [TestFixture]
@@ -299,7 +300,7 @@ var
 begin
   Guids := TOasisInjector.FieldGuids(InjectAttributeDerived);
   { 基类 1 个 + 派生类 1 个，都是 IGreetService 的 GUID }
-  Assert.AreEqual(2, Length(Guids));
+  Assert.AreEqual<Integer>(2, Integer(Length(Guids)));
   Assert.IsTrue(IsEqualGUID(Guids[0], IGreetService) or
     IsEqualGUID(Guids[1], IGreetService));
 end;
@@ -421,7 +422,7 @@ begin
   P := MergePlugin.Create;
   try
     Guids := P.Inject;
-    Assert.AreEqual(2, Length(Guids));
+    Assert.AreEqual<Integer>(2, Integer(Length(Guids)));
     LOther := False;
     LGreet := False;
     for I := 0 to High(Guids) do
@@ -456,7 +457,7 @@ begin
   P := DupPlugin.Create;
   try
     Guids := P.Inject;
-    Assert.AreEqual(1, Length(Guids));
+    Assert.AreEqual<Integer>(1, Integer(Length(Guids)));
     Assert.IsTrue(IsEqualGUID(Guids[0], IGreetService));
     { 缓存语义不变：二次调用同一数组引用 }
     Assert.IsTrue(Pointer(Guids) = Pointer(P.Inject));
@@ -912,14 +913,14 @@ begin
   Calls := 0;
   EStarted := TEvent.Create(nil, True, False, '');
   EResume := TEvent.Create(nil, True, False, '');
+  Worker := nil;
   try
     RObj := TServiceRegistry.Create(nil);
     R := RObj;
     RObj.RegisterFactory(IGreetService,
       function: IInterface
       begin
-        Inc(Calls);
-        if Calls = 1 then
+        if TInterlocked.Increment(Calls) = 1 then
         begin
           EStarted.SetEvent;
           EResume.WaitFor(5000);
@@ -947,8 +948,9 @@ begin
     Assert.AreEqual(2, Calls);
     Assert.IsTrue(MGet = WGet, 'racing resolves must converge on the single memo');
     Assert.IsTrue(R.Has(IGreetService));
-    Worker.Free;
   finally
+    EResume.SetEvent;
+    Worker.Free;
     EStarted.Free;
     EResume.Free;
   end;
@@ -1022,6 +1024,7 @@ var
   Host: THost;
   Builds: Integer;
 begin
+  Builds := 0;
   Host := THost.Create;
   try
     Host.Mount(TAnonymousPlugin.Create('factory-provider',
@@ -1115,6 +1118,65 @@ begin
     Host.Shutdown;
   finally
     Host.Free;
+  end;
+end;
+
+{ Cross-package [Inject] shadow diagnostic test: declare the shadowing
+  InjectAttribute at the very end of the unit so it NEVER shadows real
+  [Inject] classes declared above. }
+type
+  InjectAttribute = class(TCustomAttribute)
+  end;
+
+{$HINTS OFF}
+  TShadowInjectConsumer = class(TObject)
+  strict private
+    [Inject] FGreet: IGreetService;
+  end;
+{$HINTS ON}
+
+procedure TInjectorTests.Shadow_InjectAttribute_Raises_CrossPackage_Diagnostic;
+var
+  R: IServiceRegistry;
+  Obj: TShadowInjectConsumer;
+  RaisedErr: Boolean;
+  Msg: string;
+begin
+  RaisedErr := False;
+  Msg := '';
+  try
+    TOasisInjector.FieldGuids(TShadowInjectConsumer);
+  except
+    on E: EOasisInjectError do
+    begin
+      RaisedErr := True;
+      Msg := E.Message;
+    end;
+  end;
+  Assert.IsTrue(RaisedErr, 'FieldGuids must raise EOasisInjectError on shadow [Inject]');
+  Assert.IsTrue(Pos('Cross-package', Msg) > 0,
+    'Expected Cross-package diagnostic message, got: ' + Msg);
+
+  R := TServiceRegistry.Create(nil);
+  R.Register(IGreetService, TGreetServiceImpl.Create);
+  Obj := TShadowInjectConsumer.Create;
+  try
+    RaisedErr := False;
+    Msg := '';
+    try
+      TOasisInjector.Populate(Obj, R);
+    except
+      on E: EOasisInjectError do
+      begin
+        RaisedErr := True;
+        Msg := E.Message;
+      end;
+    end;
+    Assert.IsTrue(RaisedErr, 'Populate must raise EOasisInjectError on shadow [Inject]');
+    Assert.IsTrue(Pos('Cross-package', Msg) > 0,
+      'Expected Cross-package diagnostic message, got: ' + Msg);
+  finally
+    Obj.Free;
   end;
 end;
 

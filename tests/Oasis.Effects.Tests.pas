@@ -54,7 +54,7 @@ begin
     LScope.AddCleanup(procedure begin LOrder.Add(3); end);
     LScope.Dispose;
 
-    Assert.AreEqual(3, LOrder.Count);
+    Assert.AreEqual<Integer>(3, Integer(LOrder.Count));
     Assert.AreEqual(3, LOrder[0]);   // last registered runs first (LIFO)
     Assert.AreEqual(2, LOrder[1]);
     Assert.AreEqual(1, LOrder[2]);
@@ -248,7 +248,7 @@ begin
       'claimed entries must compact so long-lived scopes stay bounded');
     LScope.Dispose;
     Assert.AreEqual(2000, LClaimedRuns);
-    Assert.AreEqual(5, LOrder.Count);
+    Assert.AreEqual<Integer>(5, Integer(LOrder.Count));
     Assert.AreEqual(5, LOrder[0]);
     Assert.AreEqual(4, LOrder[1]);
     Assert.AreEqual(3, LOrder[2]);

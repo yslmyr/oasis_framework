@@ -91,6 +91,12 @@ type
 
     [Test]
     procedure PostStart_Off_Thread_Register_And_Unregister_Reconcile_On_Main_Thread;
+
+    [Test]
+    procedure RescanPending_InjectException_RecordsFailure_And_PreservesOtherPending;
+
+    [Test]
+    procedure Mount_WindowsDrivePath_RoutesToFirstLoader;
   end;
 
 implementation
@@ -161,6 +167,25 @@ type
 
   TRaisingUnloadLoader = class(TInterfacedObject, IPluginLoader)
   public
+    function Kind: string;
+    function Load(const ASource: string): TPluginFactory;
+    procedure Unload(const AFactory: TPluginFactory);
+  end;
+
+  TSecondCallRaisingInjectPlugin = class(TOasisPlugin)
+  strict private
+    FInjectCalls: Integer;
+  public
+    constructor Create(const AName: string);
+    function Inject: TArray<TGUID>; override;
+    procedure Apply(const Ctx: IContext); override;
+  end;
+
+  TPathCaptureLoader = class(TInterfacedObject, IPluginLoader)
+  strict private
+    FSources: TList<string>;
+  public
+    constructor Create(ASources: TList<string>);
     function Kind: string;
     function Load(const ASource: string): TPluginFactory;
     procedure Unload(const AFactory: TPluginFactory);
@@ -284,7 +309,7 @@ begin
     try
       Host.Mount(TConsumerPlugin.Create(Trace));   // mounts first, stays pending
       Host.Mount(TGreeterPlugin.Create);           // provides IGreeter -> consumer activates
-      Assert.AreEqual(1, Trace.Count);
+      Assert.AreEqual<Integer>(1, Integer(Trace.Count));
       Assert.AreEqual('Hello, Delphi', Trace[0]);
     finally
       Host.Free;
@@ -304,7 +329,7 @@ begin
     Host := THost.Create;
     try
       Host.Mount(TConsumerPlugin.Create(Junk));    // never satisfied
-      Assert.AreEqual(1, Length(Host.PendingPlugins));
+      Assert.AreEqual<Integer>(1, Integer(Length(Host.PendingPlugins)));
     finally
       Host.Free;
     end;
@@ -330,7 +355,7 @@ begin
     finally
       Host.Free;
     end;
-    Assert.AreEqual(3, Trace.Count);
+    Assert.AreEqual<Integer>(3, Integer(Trace.Count));
     Assert.AreEqual('starting', Trace[0]);
     Assert.AreEqual('started',  Trace[1]);
     Assert.AreEqual('stopping', Trace[2]);
@@ -351,19 +376,19 @@ begin
       Host.Mount(TConsumerPlugin.Create(Trace));   { pending: no IGreeter yet }
       Host.Mount(TGreeterPlugin.Create);            { provider -> consumer activates }
       Host.Start;
-      Assert.AreEqual(1, Trace.Count);              { consumer ran }
+      Assert.AreEqual<Integer>(1, Integer(Trace.Count));              { consumer ran }
 
       { Unload the provider: its fiber-owned IGreeter unregisters, OnServiceRemoved
         fires, the consumer is unloaded (cleanup trace) and requeued. }
       Assert.IsTrue(Host.Root.Unload('greeter'));
-      Assert.AreEqual(1, Length(Host.PendingPlugins));
+      Assert.AreEqual<Integer>(1, Integer(Length(Host.PendingPlugins)));
       Assert.AreEqual('consumer.unload', Trace[1]);
       Assert.IsFalse(Host.Root.Services.Has(IGreeter));
 
       { Remount the provider: the pending consumer re-activates automatically. }
       Host.Mount(TGreeterPlugin.Create);
-      Assert.AreEqual(0, Length(Host.PendingPlugins));
-      Assert.AreEqual(3, Trace.Count);              { greet, unload, greet again }
+      Assert.AreEqual<Integer>(0, Integer(Length(Host.PendingPlugins)));
+      Assert.AreEqual<Integer>(3, Integer(Trace.Count));              { greet, unload, greet again }
       Assert.AreEqual('Hello, Delphi', Trace[2]);
     finally
       Host.Free;
@@ -406,7 +431,7 @@ begin
       Host.Mount('inproc:c');
       Host.Mount('inproc:g');
       Host.Start;
-      Assert.AreEqual(1, LTrace.Count);
+      Assert.AreEqual<Integer>(1, Integer(LTrace.Count));
       Assert.AreEqual('Hello, Delphi', LTrace[0]);
       Host.Shutdown;
     finally
@@ -464,23 +489,23 @@ begin
     Assert.AreEqual(2, LLastArgsLen);
     Assert.AreEqual('flaky', LLastName);
     Assert.AreEqual('boom', LLastMsg);
-    Assert.AreEqual(1, Length(Host.FailedPlugins));
+    Assert.AreEqual<Integer>(1, Integer(Length(Host.FailedPlugins)));
 
     { Repeating failure must not duplicate in FailedPlugins }
     Host.Root.Reload('flaky');
-    Assert.AreEqual(1, Length(Host.FailedPlugins));
+    Assert.AreEqual<Integer>(1, Integer(Length(Host.FailedPlugins)));
 
     { Healing removes it from FailedPlugins }
     LShouldFail := False;
     Assert.IsTrue(Host.Root.Reload('flaky'));
     Assert.AreEqual(fsActive, Host.PluginState('flaky'));
-    Assert.AreEqual(0, Length(Host.FailedPlugins));
+    Assert.AreEqual<Integer>(0, Integer(Length(Host.FailedPlugins)));
 
     { Explicit Unload also removes a failed plugin from FailedPlugins }
     Host.Mount(TFlakyTogglePlugin.Create('flaky2', @LShouldFail2, False));
-    Assert.AreEqual(1, Length(Host.FailedPlugins));
+    Assert.AreEqual<Integer>(1, Integer(Length(Host.FailedPlugins)));
     Assert.IsTrue(Host.Unload('flaky2'));
-    Assert.AreEqual(0, Length(Host.FailedPlugins));
+    Assert.AreEqual<Integer>(0, Integer(Length(Host.FailedPlugins)));
   finally
     Host.Free;
   end;
@@ -528,7 +553,7 @@ begin
 
       { Unloading provider must NOT move fsFailed consumer into PendingPlugins }
       Assert.IsTrue(Host.Root.Unload('greeter'));
-      Assert.AreEqual(0, Length(Host.PendingPlugins));
+      Assert.AreEqual<Integer>(0, Integer(Length(Host.PendingPlugins)));
       Assert.AreEqual(fsFailed, Host.PluginState('flaky-consumer'));
 
       { Remount provider and heal consumer; subsequent unload DOES cascade }
@@ -575,7 +600,7 @@ begin
       Host.Mount('mock:p');
       Host.Start;
       Assert.IsTrue(Host.Unload('p'));
-      Assert.AreEqual(3, LTrace.Count);
+      Assert.AreEqual<Integer>(3, Integer(LTrace.Count));
       Assert.AreEqual('plugin.apply', LTrace[0]);
       Assert.AreEqual('plugin.cleanup', LTrace[1]);
       Assert.AreEqual('loader.unload', LTrace[2]);
@@ -917,27 +942,27 @@ begin
     Assert.AreEqual('p1', LLastName);
     Assert.IsTrue(LLastMsg <> '');
     Assert.AreEqual(fsDisposed, Host.PluginState('p1'));
-    Assert.AreEqual(1, Length(Host.FailedPlugins));
+    Assert.AreEqual<Integer>(1, Integer(Length(Host.FailedPlugins)));
     Assert.AreEqual('p1', Host.FailedPlugins[0]);
-    Assert.AreEqual(1, Length(Host.FailedPlugins));
+    Assert.AreEqual<Integer>(1, Integer(Length(Host.FailedPlugins)));
 
     { Re-mounting as pending prunes the stale InRoot=False failure entry }
     Host.Mount(TSimpleHealPlugin.Create('p1', True));
     Assert.AreEqual(fsPending, Host.PluginState('p1'));
-    Assert.AreEqual(0, Length(Host.FailedPlugins));
+    Assert.AreEqual<Integer>(0, Integer(Length(Host.FailedPlugins)));
 
     { 2. Active mount prunes InRoot=False failure entry }
     Host.Mount(TNonObjectPlugin.Create('p2'));
-    Assert.AreEqual(1, Length(Host.FailedPlugins));
+    Assert.AreEqual<Integer>(1, Integer(Length(Host.FailedPlugins)));
     Host.Mount(TSimpleHealPlugin.Create('p2', False));
     Assert.AreEqual(fsActive, Host.PluginState('p2'));
-    Assert.AreEqual(0, Length(Host.FailedPlugins));
+    Assert.AreEqual<Integer>(0, Integer(Length(Host.FailedPlugins)));
 
     { 3. Explicit Unload clears InRoot=False failure entry }
     Host.Mount(TNonObjectPlugin.Create('p3'));
-    Assert.AreEqual(1, Length(Host.FailedPlugins));
+    Assert.AreEqual<Integer>(1, Integer(Length(Host.FailedPlugins)));
     Assert.IsTrue(Host.Unload('p3'));
-    Assert.AreEqual(0, Length(Host.FailedPlugins));
+    Assert.AreEqual<Integer>(0, Integer(Length(Host.FailedPlugins)));
   finally
     Host.Free;
   end;
@@ -1005,13 +1030,13 @@ begin
 
       Assert.AreEqual('', LBgErr);
       Assert.IsTrue(Host.Root.Services.Has(IGreeter));
-      Assert.AreEqual(0, Length(Host.FailedPlugins));
+      Assert.AreEqual<Integer>(0, Integer(Length(Host.FailedPlugins)));
       Assert.AreEqual(fsPending, Host.PluginState('consumer'));
 
       Host.Start;
       Assert.AreEqual(fsActive, Host.PluginState('consumer'));
-      Assert.AreEqual(0, Length(Host.PendingPlugins));
-      Assert.AreEqual(1, LTrace.Count);
+      Assert.AreEqual<Integer>(0, Integer(Length(Host.PendingPlugins)));
+      Assert.AreEqual<Integer>(1, Integer(LTrace.Count));
 
       LBgErr := '';
       LUnregOk := False;
@@ -1037,7 +1062,7 @@ begin
       Assert.AreEqual('', LBgErr);
       Assert.IsTrue(LUnregOk);
       Assert.IsFalse(Host.Root.Services.Has(IGreeter));
-      Assert.AreEqual(0, Length(Host.FailedPlugins));
+      Assert.AreEqual<Integer>(0, Integer(Length(Host.FailedPlugins)));
     finally
       Host.Free;
     end;
@@ -1088,7 +1113,7 @@ begin
       Host.Mount(TConsumerPlugin.Create(LTrace));
       Host.Start;
       Assert.AreEqual(fsPending, Host.PluginState('consumer'));
-      Assert.AreEqual(0, LTrace.Count);
+      Assert.AreEqual<Integer>(0, Integer(LTrace.Count));
 
       { N5: post-Start off-thread Register queues main-thread reconcile }
       LBgErr := '';
@@ -1113,8 +1138,8 @@ begin
       Assert.AreEqual('', LBgErr);
       CheckSynchronize;
       Assert.AreEqual(fsActive, Host.PluginState('consumer'));
-      Assert.AreEqual(0, Length(Host.PendingPlugins));
-      Assert.AreEqual(1, LTrace.Count);
+      Assert.AreEqual<Integer>(0, Integer(Length(Host.PendingPlugins)));
+      Assert.AreEqual<Integer>(1, Integer(LTrace.Count));
       Assert.AreEqual('Hello, Delphi', LTrace[0]);
 
       { N6: post-Start off-thread Unregister queues main-thread cascade }
@@ -1142,8 +1167,8 @@ begin
       Assert.IsTrue(LUnregOk);
       CheckSynchronize;
       Assert.AreEqual(fsPending, Host.PluginState('consumer'));
-      Assert.AreEqual(1, Length(Host.PendingPlugins));
-      Assert.AreEqual(2, LTrace.Count);
+      Assert.AreEqual<Integer>(1, Integer(Length(Host.PendingPlugins)));
+      Assert.AreEqual<Integer>(2, Integer(LTrace.Count));
       Assert.AreEqual('consumer.unload', LTrace[1]);
 
       { Explicit Reconcile drains deferred off-thread work without CheckSynchronize }
@@ -1169,14 +1194,116 @@ begin
       Assert.AreEqual('', LBgErr);
       Host.Reconcile;
       Assert.AreEqual(fsActive, Host.PluginState('consumer'));
-      Assert.AreEqual(0, Length(Host.PendingPlugins));
-      Assert.AreEqual(3, LTrace.Count);
+      Assert.AreEqual<Integer>(0, Integer(Length(Host.PendingPlugins)));
+      Assert.AreEqual<Integer>(3, Integer(LTrace.Count));
       Assert.AreEqual('Hello, Delphi', LTrace[2]);
     finally
       Host.Free;
     end;
   finally
     LTrace.Free;
+  end;
+end;
+
+{ TSecondCallRaisingInjectPlugin }
+
+constructor TSecondCallRaisingInjectPlugin.Create(const AName: string);
+begin
+  inherited Create(AName);
+  AddInject(IGreeter);
+end;
+
+function TSecondCallRaisingInjectPlugin.Inject: TArray<TGUID>;
+begin
+  Inc(FInjectCalls);
+  if FInjectCalls >= 2 then
+    raise EOasisInjectError.Create('inject-boom');
+  Result := inherited Inject;
+end;
+
+procedure TSecondCallRaisingInjectPlugin.Apply(const Ctx: IContext);
+begin
+  { empty concrete override to avoid W1020 }
+end;
+
+{ TPathCaptureLoader }
+
+constructor TPathCaptureLoader.Create(ASources: TList<string>);
+begin
+  inherited Create;
+  FSources := ASources;
+end;
+
+function TPathCaptureLoader.Kind: string;
+begin
+  Result := 'cap';
+end;
+
+function TPathCaptureLoader.Load(const ASource: string): TPluginFactory;
+var
+  LSource: string;
+begin
+  FSources.Add(ASource);
+  LSource := ASource;
+  Result := function: IPlugin
+            begin
+              Result := TSimpleHealPlugin.Create(LSource, False);
+            end;
+end;
+
+procedure TPathCaptureLoader.Unload(const AFactory: TPluginFactory);
+begin
+end;
+
+procedure THostTests.RescanPending_InjectException_RecordsFailure_And_PreservesOtherPending;
+var
+  Host: THost;
+begin
+  Host := THost.Create;
+  try
+    Host.Mount(TSecondCallRaisingInjectPlugin.Create('bad-inject'));
+    Host.Mount(TSimpleHealPlugin.Create('still-pending', True));
+    Assert.AreEqual<Integer>(2, Integer(Length(Host.PendingPlugins)));
+    Host.Start;
+    Assert.AreEqual<Integer>(1, Integer(Length(Host.PendingPlugins)));
+    Assert.AreEqual('still-pending', Host.PendingPlugins[0]);
+    Assert.AreEqual<Integer>(1, Integer(Length(Host.FailedPlugins)));
+    Assert.AreEqual('bad-inject', Host.FailedPlugins[0]);
+    Host.Shutdown;
+  finally
+    Host.Free;
+  end;
+end;
+
+procedure THostTests.Mount_WindowsDrivePath_RoutesToFirstLoader;
+var
+  Host: THost;
+  LSources: TList<string>;
+begin
+  LSources := TList<string>.Create;
+  try
+    Host := THost.Create;
+    try
+      Host.Use(TPathCaptureLoader.Create(LSources));
+      Host.Mount('C:\plugins\Foo.bpl');
+      Host.Mount('C:/a.bpl');
+      Assert.AreEqual<Integer>(2, Integer(LSources.Count));
+      Assert.AreEqual('C:\plugins\Foo.bpl', LSources[0]);
+      Assert.AreEqual('C:/a.bpl', LSources[1]);
+      Assert.WillRaise(
+        procedure begin Host.Mount('C:'); end,
+        EOasisLoaderError);
+      Assert.WillRaise(
+        procedure begin Host.Mount('C:a.bpl'); end,
+        EOasisLoaderError);
+      Assert.WillRaise(
+        procedure begin Host.Mount('unknown:foo'); end,
+        EOasisLoaderError);
+    finally
+      Host.Free;
+    end;
+  finally
+    LSources.Free;
   end;
 end;
 

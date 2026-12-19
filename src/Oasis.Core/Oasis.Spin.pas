@@ -10,7 +10,7 @@
     count.
 
   Both spin on TInterlocked.CompareExchange and yield the core between
-  attempts (SwitchToThread on Windows, Sleep(0) elsewhere). They are meant for
+  attempts (SwitchToThread on Windows, TThread.Yield elsewhere). They are meant for
   critical sections lasting a few CPU cycles - exactly the profile of the
   event/service/effect hot paths. For long sections keep TCriticalSection.
   WARNING: calling Enter twice on the same thread deadlocks (non-reentrant). *)
@@ -32,7 +32,7 @@ type
 
   TOasisRWSpinLock = record
   strict private
-    FState: Integer;   { bit 0 = writer; bits 1.. = reader count / 2 }
+    FState: Integer;   { bit 0 = writer; bits 1.. = reader count * 2 }
     class procedure YieldCore; static;
   public
     procedure EnterRead;
@@ -44,8 +44,9 @@ type
 implementation
 
 uses
+  System.SyncObjs,
   {$IFDEF MSWINDOWS}
-  System.SyncObjs, Winapi.Windows;
+  Winapi.Windows;
   {$ELSE}
   System.Classes;
   {$ENDIF}
@@ -57,7 +58,7 @@ begin
   {$IFDEF MSWINDOWS}
   SwitchToThread;
   {$ELSE}
-  Sleep(0);
+  TThread.Yield;
   {$ENDIF}
 end;
 
@@ -79,7 +80,7 @@ begin
   {$IFDEF MSWINDOWS}
   SwitchToThread;
   {$ELSE}
-  Sleep(0);
+  TThread.Yield;
   {$ENDIF}
 end;
 

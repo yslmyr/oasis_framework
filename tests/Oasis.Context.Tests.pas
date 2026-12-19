@@ -424,7 +424,7 @@ begin
     Assert.IsTrue(Ctx.Reload('a'));
     LTrace.Clear;
     Ctx.Dispose;
-    Assert.AreEqual(2, LTrace.Count);
+    Assert.AreEqual<Integer>(2, Integer(LTrace.Count));
     Assert.AreEqual('b.unload', LTrace[0]);
     Assert.AreEqual('a.unload', LTrace[1]);
   finally
@@ -587,7 +587,7 @@ begin
 
     LTrace.Clear;
     Ctx.Dispose;
-    Assert.AreEqual(2, LTrace.Count);
+    Assert.AreEqual<Integer>(2, Integer(LTrace.Count));
     Assert.AreEqual('c.unload', LTrace[0]);
     Assert.AreEqual('b.unload', LTrace[1]);
   finally
@@ -671,12 +671,12 @@ begin
       Ctx.Plugin(LPluginObj);
 
       Assert.AreEqual(LPluginPtr, LStub.Target);
-      Assert.AreEqual(2, LTrace.Count);
+      Assert.AreEqual<Integer>(2, Integer(LTrace.Count));
       Assert.AreEqual('activator.activate', LTrace[0]);
       Assert.AreEqual('p.apply', LTrace[1]);
 
       Assert.IsTrue(Ctx.Unload('p'));
-      Assert.AreEqual(4, LTrace.Count);
+      Assert.AreEqual<Integer>(4, Integer(LTrace.Count));
       Assert.AreEqual('p.unload', LTrace[2]);
       Assert.AreEqual('activator.cleanup', LTrace[3]);
 
@@ -684,11 +684,11 @@ begin
       LTrace.Clear;
       Ctx.Plugin(TRecordingPlugin.Create('q', LTrace));
       Assert.AreEqual(fsActive, Ctx.PluginState('q'));
-      Assert.AreEqual(1, LTrace.Count);
+      Assert.AreEqual<Integer>(1, Integer(LTrace.Count));
       Assert.AreEqual('q.apply', LTrace[0]);
 
       Ctx.Dispose;
-      Assert.AreEqual(2, LTrace.Count);
+      Assert.AreEqual<Integer>(2, Integer(LTrace.Count));
       Assert.AreEqual('q.unload', LTrace[1]);
     finally
       TContext.SetPluginActivator(LPrev);
