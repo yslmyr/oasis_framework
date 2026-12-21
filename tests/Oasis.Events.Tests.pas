@@ -4,7 +4,7 @@ interface
 
 uses
   DUnitX.TestFramework, System.SysUtils, System.Classes, System.Rtti,
-  System.Generics.Collections,
+  System.SyncObjs, System.Generics.Collections,
   Oasis.Types, Oasis.Errors, Oasis.Effects, Oasis.Events;
 type
   [TestFixture]
@@ -48,6 +48,9 @@ type
 
     [Test]
     procedure On_NilHandler_Raises_EOasisError;
+
+    [Test]
+    procedure Reentrant_OwnerScope_Destroy_Does_Not_Deadlock;
   end;
 
 implementation
@@ -454,6 +457,139 @@ begin
   finally
     LScope.Dispose;
   end;
+end;
+
+type
+  TReenterEventScope = class(TInterfacedObject, IEffectScope)
+  strict private
+    FOnDestroy: TProc;
+  public
+    constructor Create(AOnDestroy: TProc);
+    destructor Destroy; override;
+    function IsActive: Boolean;
+    function Add(AEffect: TEffectFn): TDisposer;
+    function AddCleanup(ACleanup: TDisposer): TDisposer;
+    procedure AddDisposable(AObj: IInterface);
+    procedure Dispose;
+  end;
+
+constructor TReenterEventScope.Create(AOnDestroy: TProc);
+begin
+  inherited Create;
+  FOnDestroy := AOnDestroy;
+end;
+
+destructor TReenterEventScope.Destroy;
+begin
+  if Assigned(FOnDestroy) then
+    FOnDestroy();
+  inherited Destroy;
+end;
+
+function TReenterEventScope.IsActive: Boolean;
+begin
+  Result := True;
+end;
+
+function TReenterEventScope.Add(AEffect: TEffectFn): TDisposer;
+begin
+  Result := nil;
+end;
+
+function TReenterEventScope.AddCleanup(ACleanup: TDisposer): TDisposer;
+begin
+  Result := nil;
+end;
+
+procedure TReenterEventScope.AddDisposable(AObj: IInterface);
+begin
+end;
+
+procedure TReenterEventScope.Dispose;
+begin
+end;
+
+procedure RunEventTestWithTimeout(const ALabel: string; AProc: TProc);
+var
+  LDone: TEvent;
+  LErr: string;
+  LThread: TThread;
+  LWait: TWaitResult;
+begin
+  LErr := '';
+  LDone := TEvent.Create(nil, True, False, '');
+  LThread := TThread.CreateAnonymousThread(
+    procedure
+    begin
+      try
+        try
+          AProc();
+        except
+          on E: Exception do
+            LErr := E.ClassName + ': ' + E.Message;
+        end;
+      finally
+        LDone.SetEvent;
+      end;
+    end);
+  LThread.FreeOnTerminate := False;
+  LThread.Start;
+  LWait := LDone.WaitFor(3000);
+  if LWait <> wrSignaled then
+  begin
+    { Skip WaitFor/Free on timeout so a deadlocked worker cannot hang the runner. }
+    Assert.Fail(ALabel + ' timed out after 3000ms (possible spinlock self-deadlock)');
+    Exit;
+  end;
+  LThread.WaitFor;
+  LThread.Free;
+  LDone.Free;
+  Assert.AreEqual('', LErr, ALabel + ' raised unexpected error: ' + LErr);
+end;
+
+function MakeReenterEventScope(ABus: TEventBus; AHits: PInteger): IEffectScope;
+begin
+  Result := TReenterEventScope.Create(
+    procedure
+    begin
+      ABus.Emit('reenter', []);
+      TInterlocked.Increment(AHits^);
+    end);
+end;
+
+procedure SetBusOwnerReenter(ABus: TEventBus; AHits: PInteger);
+begin
+  ABus.SetOwnerScope(MakeReenterEventScope(ABus, AHits));
+end;
+
+procedure SetBusThreadOwnerReenter(ABus: TEventBus; AHits: PInteger);
+begin
+  ABus.SetThreadOwnerScope(MakeReenterEventScope(ABus, AHits));
+end;
+
+procedure TEventsTests.Reentrant_OwnerScope_Destroy_Does_Not_Deadlock;
+begin
+  RunEventTestWithTimeout('Events.SetOwnerScope/SetThreadOwnerScope',
+    procedure
+    var
+      LBusObj: TEventBus;
+      LBus: IEventBus;
+      LHits: Integer;
+    begin
+      LHits := 0;
+      LBusObj := TEventBus.Create(nil, nil);
+      LBus := LBusObj;
+
+      SetBusOwnerReenter(LBusObj, @LHits);
+      LBus.SetOwnerScope(nil);
+      Assert.AreEqual<Integer>(1, TInterlocked.CompareExchange(LHits, 0, 0), 'SetOwnerScope');
+
+      SetBusThreadOwnerReenter(LBusObj, @LHits);
+      SetBusThreadOwnerReenter(LBusObj, @LHits);
+      Assert.AreEqual<Integer>(2, TInterlocked.CompareExchange(LHits, 0, 0), 'SetThreadOwnerScope overwrite');
+      LBusObj.SetThreadOwnerScope(nil);
+      Assert.AreEqual<Integer>(3, TInterlocked.CompareExchange(LHits, 0, 0), 'SetThreadOwnerScope remove');
+    end);
 end;
 
 initialization

@@ -185,7 +185,7 @@ var
   LAdded: TServiceAddedEvent;
   LOwner: IEffectScope;
   LReg: TServiceRegistry;
-  LEntry: TServiceEntry;
+  LEntry, LOldEntry: TServiceEntry;
   LGuid: TGUID;
   LToken: UInt64;
   LThreadID: TThreadID;
@@ -199,11 +199,13 @@ begin
       Exit;
     Inc(FNextToken);
     LEntry := TServiceEntry.Make(AKind, FNextToken, AInstance, AFactory);
+    FMap.TryGetValue(AGUID, LOldEntry);
     FMap.AddOrSetValue(AGUID, LEntry);
     LAdded := FOnServiceAdded;
   finally
     FLock.LeaveWrite;
   end;
+  LOldEntry := Default(TServiceEntry);
   if LOwner <> nil then
   begin
     { Capture ONLY Self/GUID/token (never IServiceRegistry - refcount cycle,
@@ -247,10 +249,11 @@ end;
 function TServiceRegistry.Unregister(const AGUID: TGUID): Boolean;
 var
   LRemoved: TServiceRemovedEvent;
+  LOldEntry: TServiceEntry;
 begin
   FLock.EnterWrite;
   try
-    Result := FMap.ContainsKey(AGUID);
+    Result := FMap.TryGetValue(AGUID, LOldEntry);
     if Result then
     begin
       FMap.Remove(AGUID);
@@ -259,6 +262,7 @@ begin
   finally
     FLock.LeaveWrite;
   end;
+  LOldEntry := Default(TServiceEntry);
   if Result and Assigned(LRemoved) then
     LRemoved(AGUID);
 end;
@@ -293,7 +297,7 @@ end;
 function TServiceRegistry.Resolve(const AGUID: TGUID; out AInstance: IInterface): Boolean;
 var
   LEntry, LNow: TServiceEntry;
-  LBuilt: IInterface;
+  LBuilt, LWinner: IInterface;
   LFound: Boolean;
 begin
   LFound := False;
@@ -332,6 +336,7 @@ begin
   if LBuilt = nil then
     raise EOasisServiceFactoryError.CreateFmt(
       'Service factory returned nil for %s', [GUIDToString(AGUID)]);
+  LWinner := nil;
   if LEntry.Kind = skLazySingleton then
   begin
     FLock.EnterWrite;
@@ -342,18 +347,24 @@ begin
         already carries a memo (a racing resolve won while we were building),
         converge on the winner's instance instead of returning our duplicate
         build - every caller of one registration sees one singleton. The
-        losing build is released when LBuilt goes out of scope. }
+        losing build is released outside the spinlock. }
       if FMap.TryGetValue(AGUID, LNow) and (LNow.Token = LEntry.Token) then
       begin
         if LNow.Instance = nil then
           FMap.AddOrSetValue(AGUID,
             TServiceEntry.Make(LEntry.Kind, LEntry.Token, LBuilt, LEntry.Factory))
         else
-          LBuilt := LNow.Instance;
+          LWinner := LNow.Instance;
       end;
     finally
       FLock.LeaveWrite;
     end;
+    if LWinner <> nil then
+    begin
+      LBuilt := LWinner;
+      LWinner := nil;
+    end;
+    LNow := Default(TServiceEntry);
   end;
   AInstance := LBuilt;
   Result := True;
@@ -377,42 +388,56 @@ begin
 end;
 
 procedure TServiceRegistry.SetOnServiceAdded(AHandler: TServiceAddedEvent);
+var
+  LOld: TServiceAddedEvent;
 begin
   FLock.EnterWrite;
   try
+    LOld := FOnServiceAdded;
     FOnServiceAdded := AHandler;
   finally
     FLock.LeaveWrite;
   end;
+  LOld := nil;
 end;
 
 procedure TServiceRegistry.SetOnServiceRemoved(AHandler: TServiceRemovedEvent);
+var
+  LOld: TServiceRemovedEvent;
 begin
   FLock.EnterWrite;
   try
+    LOld := FOnServiceRemoved;
     FOnServiceRemoved := AHandler;
   finally
     FLock.LeaveWrite;
   end;
+  LOld := nil;
 end;
 
 procedure TServiceRegistry.SetOwnerScope(AScope: IEffectScope);
+var
+  LOld: IEffectScope;
 begin
   FLock.EnterWrite;
   try
+    LOld := FOwner;
     FOwner := AScope;
   finally
     FLock.LeaveWrite;
   end;
+  LOld := nil;
 end;
 
 procedure TServiceRegistry.SetThreadOwnerScope(AScope: IEffectScope);
 var
   LThreadID: TThreadID;
+  LOldOwner: IEffectScope;
 begin
   LThreadID := TThread.CurrentThread.ThreadID;
   FLock.EnterWrite;
   try
+    FThreadOwners.TryGetValue(LThreadID, LOldOwner);
     if AScope <> nil then
       FThreadOwners.AddOrSetValue(LThreadID, AScope)
     else
@@ -420,6 +445,7 @@ begin
   finally
     FLock.LeaveWrite;
   end;
+  LOldOwner := nil;
 end;
 
 end.

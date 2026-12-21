@@ -103,6 +103,15 @@ type
 
     [Test]
     procedure CascadeServiceRemoved_InjectException_RecordsFailure_And_CascadesOthers;
+
+    [Test]
+    procedure Host_Unload_ReEntrant_While_FsUnloading_Does_Not_Unload_Loader;
+
+    [Test]
+    procedure Host_Unload_Duplicate_Name_Unloads_All_Fibers_Before_Loaders;
+
+    [Test]
+    procedure Host_Unload_SelfRemounting_Raises_EOasisError_At_MaxPasses;
   end;
 
 implementation
@@ -1463,6 +1472,368 @@ begin
     Assert.AreEqual('good-cons', Host.PendingPlugins[0]);
     Host.Shutdown;
   finally
+    Host.Free;
+  end;
+end;
+
+type
+  PFiberState = ^TFiberState;
+
+  TReentrantUnloadPlugin = class(TOasisPlugin)
+  strict private
+    FHost: THost;
+    FReEntrantState: PFiberState;
+    FReEntrantResult: PBoolean;
+    FUnloadCountAtReentry: PInteger;
+    FUnloadCount: PInteger;
+  public
+    constructor Create(AHost: THost; AReEntrantState: PFiberState;
+      AReEntrantResult: PBoolean; AUnloadCountAtReentry, AUnloadCount: PInteger);
+    procedure Apply(const Ctx: IContext); override;
+  end;
+
+  TReentrantUnloadLoader = class(TInterfacedObject, IPluginLoader)
+  strict private
+    FHost: THost;
+    FReEntrantState: PFiberState;
+    FReEntrantResult: PBoolean;
+    FUnloadCountAtReentry: PInteger;
+    FUnloadCount: PInteger;
+  public
+    constructor Create(AHost: THost; AReEntrantState: PFiberState;
+      AReEntrantResult: PBoolean; AUnloadCountAtReentry, AUnloadCount: PInteger);
+    function Kind: string;
+    function Load(const ASource: string): TPluginFactory;
+    procedure Unload(const AFactory: TPluginFactory);
+  end;
+
+  TDupOrderPlugin = class(TOasisPlugin)
+  strict private
+    FOrder: TList<string>;
+  public
+    constructor Create(const AName: string; AOrder: TList<string>);
+    procedure Apply(const Ctx: IContext); override;
+  end;
+
+  TDupOrderLoader = class(TInterfacedObject, IPluginLoader)
+  strict private
+    FOrder: TList<string>;
+  public
+    constructor Create(AOrder: TList<string>);
+    function Kind: string;
+    function Load(const ASource: string): TPluginFactory;
+    procedure Unload(const AFactory: TPluginFactory);
+  end;
+
+  TSelfRemountPlugin = class(TOasisPlugin)
+  strict private
+    FHost: THost;
+    FActive: PBoolean;
+  public
+    constructor Create(const AName: string; AHost: THost; AActive: PBoolean);
+    procedure Apply(const Ctx: IContext); override;
+  end;
+
+  TSelfRemountLoader = class(TInterfacedObject, IPluginLoader)
+  strict private
+    FHost: THost;
+    FActive: PBoolean;
+    FUnloadCount: PInteger;
+  public
+    constructor Create(AHost: THost; AActive: PBoolean; AUnloadCount: PInteger);
+    function Kind: string;
+    function Load(const ASource: string): TPluginFactory;
+    procedure Unload(const AFactory: TPluginFactory);
+  end;
+
+{ TReentrantUnloadPlugin }
+
+constructor TReentrantUnloadPlugin.Create(AHost: THost;
+  AReEntrantState: PFiberState; AReEntrantResult: PBoolean;
+  AUnloadCountAtReentry, AUnloadCount: PInteger);
+begin
+  inherited Create('reent');
+  FHost := AHost;
+  FReEntrantState := AReEntrantState;
+  FReEntrantResult := AReEntrantResult;
+  FUnloadCountAtReentry := AUnloadCountAtReentry;
+  FUnloadCount := AUnloadCount;
+end;
+
+procedure TReentrantUnloadPlugin.Apply(const Ctx: IContext);
+var
+  LHost: THost;
+  LStateOut: PFiberState;
+  LResOut: PBoolean;
+  LCountAtReentryOut: PInteger;
+  LCountPtr: PInteger;
+begin
+  LHost := FHost;
+  LStateOut := FReEntrantState;
+  LResOut := FReEntrantResult;
+  LCountAtReentryOut := FUnloadCountAtReentry;
+  LCountPtr := FUnloadCount;
+  Ctx.Effects.AddCleanup(
+    procedure
+    begin
+      LStateOut^ := LHost.PluginState('reent');
+      LResOut^ := LHost.Unload('reent');
+      LCountAtReentryOut^ := LCountPtr^;
+    end);
+end;
+
+{ TReentrantUnloadLoader }
+
+constructor TReentrantUnloadLoader.Create(AHost: THost;
+  AReEntrantState: PFiberState; AReEntrantResult: PBoolean;
+  AUnloadCountAtReentry, AUnloadCount: PInteger);
+begin
+  inherited Create;
+  FHost := AHost;
+  FReEntrantState := AReEntrantState;
+  FReEntrantResult := AReEntrantResult;
+  FUnloadCountAtReentry := AUnloadCountAtReentry;
+  FUnloadCount := AUnloadCount;
+end;
+
+function TReentrantUnloadLoader.Kind: string;
+begin
+  Result := 'reent';
+end;
+
+function TReentrantUnloadLoader.Load(const ASource: string): TPluginFactory;
+var
+  LHost: THost;
+  LStateOut: PFiberState;
+  LResOut: PBoolean;
+  LCountAtReentryOut: PInteger;
+  LCountPtr: PInteger;
+begin
+  LHost := FHost;
+  LStateOut := FReEntrantState;
+  LResOut := FReEntrantResult;
+  LCountAtReentryOut := FUnloadCountAtReentry;
+  LCountPtr := FUnloadCount;
+  Result := function: IPlugin
+            begin
+              Result := TReentrantUnloadPlugin.Create(LHost, LStateOut, LResOut,
+                LCountAtReentryOut, LCountPtr);
+            end;
+end;
+
+procedure TReentrantUnloadLoader.Unload(const AFactory: TPluginFactory);
+begin
+  Inc(FUnloadCount^);
+end;
+
+{ TDupOrderPlugin }
+
+constructor TDupOrderPlugin.Create(const AName: string; AOrder: TList<string>);
+begin
+  inherited Create(AName);
+  FOrder := AOrder;
+end;
+
+procedure TDupOrderPlugin.Apply(const Ctx: IContext);
+var
+  LOrder: TList<string>;
+begin
+  LOrder := FOrder;
+  Ctx.Effects.AddCleanup(
+    procedure
+    begin
+      LOrder.Add('cleanup');
+    end);
+end;
+
+{ TDupOrderLoader }
+
+constructor TDupOrderLoader.Create(AOrder: TList<string>);
+begin
+  inherited Create;
+  FOrder := AOrder;
+end;
+
+function TDupOrderLoader.Kind: string;
+begin
+  Result := 'dupord';
+end;
+
+function TDupOrderLoader.Load(const ASource: string): TPluginFactory;
+var
+  LName: string;
+  LOrder: TList<string>;
+begin
+  LName := ASource;
+  LOrder := FOrder;
+  Result := function: IPlugin
+            begin
+              Result := TDupOrderPlugin.Create(LName, LOrder);
+            end;
+end;
+
+procedure TDupOrderLoader.Unload(const AFactory: TPluginFactory);
+begin
+  FOrder.Add('unload');
+end;
+
+{ TSelfRemountPlugin }
+
+constructor TSelfRemountPlugin.Create(const AName: string; AHost: THost;
+  AActive: PBoolean);
+begin
+  inherited Create(AName);
+  FHost := AHost;
+  FActive := AActive;
+end;
+
+procedure TSelfRemountPlugin.Apply(const Ctx: IContext);
+var
+  LName: string;
+  LHost: THost;
+  LActive: PBoolean;
+begin
+  LName := PluginName;
+  LHost := FHost;
+  LActive := FActive;
+  Ctx.Effects.AddCleanup(
+    procedure
+    begin
+      if LActive^ then
+        LHost.Root.Plugin(TSelfRemountPlugin.Create(LName, LHost, LActive));
+    end);
+end;
+
+{ TSelfRemountLoader }
+
+constructor TSelfRemountLoader.Create(AHost: THost; AActive: PBoolean;
+  AUnloadCount: PInteger);
+begin
+  inherited Create;
+  FHost := AHost;
+  FActive := AActive;
+  FUnloadCount := AUnloadCount;
+end;
+
+function TSelfRemountLoader.Kind: string;
+begin
+  Result := 'loop';
+end;
+
+function TSelfRemountLoader.Load(const ASource: string): TPluginFactory;
+var
+  LName: string;
+  LHost: THost;
+  LActive: PBoolean;
+begin
+  LName := ASource;
+  LHost := FHost;
+  LActive := FActive;
+  Result := function: IPlugin
+            begin
+              Result := TSelfRemountPlugin.Create(LName, LHost, LActive);
+            end;
+end;
+
+procedure TSelfRemountLoader.Unload(const AFactory: TPluginFactory);
+begin
+  Inc(FUnloadCount^);
+end;
+
+procedure THostTests.Host_Unload_ReEntrant_While_FsUnloading_Does_Not_Unload_Loader;
+var
+  Host: THost;
+  LReEntrantState: TFiberState;
+  LReEntrantResult: Boolean;
+  LUnloadCountAtReentry, LUnloadCount: Integer;
+begin
+  LReEntrantState := fsDisposed;
+  LReEntrantResult := True;
+  LUnloadCountAtReentry := -1;
+  LUnloadCount := 0;
+  Host := THost.Create;
+  try
+    Host.Use(TReentrantUnloadLoader.Create(Host, @LReEntrantState,
+      @LReEntrantResult, @LUnloadCountAtReentry, @LUnloadCount));
+    Host.Mount('reent:reent');
+    Host.Start;
+    Assert.AreEqual(fsActive, Host.PluginState('reent'));
+    Assert.AreEqual<Integer>(0, LUnloadCount);
+
+    Assert.IsTrue(Host.Unload('reent'));
+    Assert.AreEqual(fsUnloading, LReEntrantState);
+    Assert.IsFalse(LReEntrantResult);
+    Assert.AreEqual<Integer>(0, LUnloadCountAtReentry);
+    Assert.AreEqual(fsDisposed, Host.PluginState('reent'));
+    Assert.AreEqual<Integer>(1, LUnloadCount);
+    Host.Shutdown;
+  finally
+    Host.Free;
+  end;
+end;
+
+procedure THostTests.Host_Unload_Duplicate_Name_Unloads_All_Fibers_Before_Loaders;
+var
+  Host: THost;
+  LOrder: TList<string>;
+begin
+  LOrder := TList<string>.Create;
+  try
+    Host := THost.Create;
+    try
+      Host.Use(TDupOrderLoader.Create(LOrder));
+      Host.Mount('dupord:dup');
+      Host.Mount('dupord:dup');
+      Host.Start;
+      Assert.AreEqual(fsActive, Host.PluginState('dup'));
+
+      Assert.IsTrue(Host.Unload('dup'));
+      Assert.AreEqual(fsDisposed, Host.PluginState('dup'));
+      Assert.AreEqual<Integer>(4, Integer(LOrder.Count));
+      Assert.AreEqual('cleanup', LOrder[0]);
+      Assert.AreEqual('cleanup', LOrder[1]);
+      Assert.AreEqual('unload', LOrder[2]);
+      Assert.AreEqual('unload', LOrder[3]);
+      Host.Shutdown;
+    finally
+      Host.Free;
+    end;
+  finally
+    LOrder.Free;
+  end;
+end;
+
+procedure THostTests.Host_Unload_SelfRemounting_Raises_EOasisError_At_MaxPasses;
+var
+  Host: THost;
+  LActive: Boolean;
+  LUnloadCount: Integer;
+begin
+  LActive := True;
+  LUnloadCount := 0;
+  Host := THost.Create;
+  try
+    Host.Use(TSelfRemountLoader.Create(Host, @LActive, @LUnloadCount));
+    Host.Mount('loop:loop');
+    Host.Start;
+    Assert.AreEqual(fsActive, Host.PluginState('loop'));
+
+    Assert.WillRaise(
+      procedure
+      begin
+        Host.Unload('loop');
+      end,
+      EOasisError);
+    Assert.AreEqual<Integer>(0, LUnloadCount);
+    Assert.AreEqual(fsActive, Host.PluginState('loop'));
+
+    LActive := False;
+    Assert.IsTrue(Host.Unload('loop'));
+    Assert.AreEqual(fsDisposed, Host.PluginState('loop'));
+    Assert.AreEqual<Integer>(1, LUnloadCount);
+    Host.Shutdown;
+  finally
+    LActive := False;
     Host.Free;
   end;
 end;

@@ -34,6 +34,15 @@ type
 
     [Test]
     procedure BplLoader_Destroy_Detaches_And_Frees_Factory_Zero_Leak;
+
+    [Test]
+    procedure BplLoader_RaisingCtor_Raises_EOasisLoaderError_And_Unloads;
+
+    [Test]
+    procedure Host_Mount_RaisingPluginName_Raises_EOasisLoaderError_And_Unloads;
+
+    [Test]
+    procedure Host_Mount_DupName_Unload_Disposes_All_Fibers_And_Unloads_Bpl;
   end;
 
 implementation
@@ -337,6 +346,106 @@ begin
       LLoader := nil;
     UnloadProbeIfLoaded;
     LCounters.Free;
+  end;
+end;
+
+procedure TBplLoaderTests.BplLoader_RaisingCtor_Raises_EOasisLoaderError_And_Unloads;
+var
+  LLoader: IPluginLoader;
+  LErrMsg: string;
+  LRaised: Boolean;
+begin
+  LLoader := TBplPluginLoader.Create;
+  try
+    LRaised := False;
+    LErrMsg := '';
+    try
+      LLoader.Load(ProbeBplPath + ';factory=TRaisingCtorProbeFactory');
+    except
+      on E: EOasisLoaderError do
+      begin
+        LRaised := True;
+        LErrMsg := E.Message;
+      end;
+    end;
+    Assert.IsTrue(LRaised, 'Expected EOasisLoaderError from raising BPL factory ctor');
+    Assert.IsTrue(Pos('TBplProbeException', LErrMsg) > 0, LErrMsg);
+    Assert.IsTrue(Pos('probe ctor boom', LErrMsg) > 0, LErrMsg);
+    Assert.IsTrue(GetModuleHandle('ProbePlugin.bpl') = 0,
+      'Raising factory ctor must unload ProbePlugin.bpl');
+  finally
+    LLoader := nil;
+  end;
+end;
+
+procedure TBplLoaderTests.Host_Mount_RaisingPluginName_Raises_EOasisLoaderError_And_Unloads;
+var
+  LHost: THost;
+  LErrMsg: string;
+  LRaised: Boolean;
+begin
+  LHost := THost.Create;
+  try
+    LHost.Use(TBplPluginLoader.Create);
+    LRaised := False;
+    LErrMsg := '';
+    try
+      LHost.Mount('bpl:' + ProbeBplPath + ';factory=TRaisingNameProbeFactory');
+    except
+      on E: EOasisLoaderError do
+      begin
+        LRaised := True;
+        LErrMsg := E.Message;
+      end;
+    end;
+    Assert.IsTrue(LRaised, 'Expected EOasisLoaderError from raising BPL PluginName');
+    Assert.IsTrue(Pos('TBplProbeException', LErrMsg) > 0, LErrMsg);
+    Assert.IsTrue(Pos('probe name boom', LErrMsg) > 0, LErrMsg);
+    Assert.IsTrue(GetModuleHandle('ProbePlugin.bpl') = 0,
+      'Raising PluginName must unload ProbePlugin.bpl');
+    LHost.Shutdown;
+  finally
+    LHost.Free;
+  end;
+end;
+
+procedure TBplLoaderTests.Host_Mount_DupName_Unload_Disposes_All_Fibers_And_Unloads_Bpl;
+var
+  LHost: THost;
+  LApplied, LCleaned: Integer;
+begin
+  LApplied := 0;
+  LCleaned := 0;
+  LHost := THost.Create;
+  try
+    LHost.Use(TBplPluginLoader.Create);
+    LHost.Root.Events.On('probe.dup.applied',
+      procedure(const A: array of const)
+      begin
+        Inc(LApplied);
+      end);
+    LHost.Root.Events.On('probe.dup.cleanup',
+      procedure(const A: array of const)
+      begin
+        Inc(LCleaned);
+      end);
+    LHost.Mount('bpl:' + ProbeBplPath + ';factory=TDupNameProbeFactoryA');
+    LHost.Mount('bpl:' + ProbeBplPath + ';factory=TDupNameProbeFactoryB');
+    LHost.Start;
+    Assert.AreEqual(fsActive, LHost.PluginState('dup-probe-bpl'));
+    Assert.AreEqual<Integer>(2, Integer(LApplied));
+    Assert.AreEqual<Integer>(0, Integer(LCleaned));
+    Assert.IsTrue(GetModuleHandle('ProbePlugin.bpl') <> 0,
+      'ProbePlugin.bpl should be loaded while dup-name plugins are active');
+
+    Assert.IsTrue(LHost.Unload('dup-probe-bpl'));
+    Assert.AreEqual(fsDisposed, LHost.PluginState('dup-probe-bpl'));
+    Assert.AreEqual<Integer>(2, Integer(LCleaned));
+    Assert.IsTrue(GetModuleHandle('ProbePlugin.bpl') = 0,
+      'THost.Unload must unload ProbePlugin.bpl after all dup-name fibers dispose');
+    LHost.Shutdown;
+  finally
+    LHost.Free;
   end;
 end;
 

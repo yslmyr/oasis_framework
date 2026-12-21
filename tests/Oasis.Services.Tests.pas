@@ -4,7 +4,7 @@ interface
 
 uses
   DUnitX.TestFramework, System.SysUtils, System.Classes, System.SyncObjs,
-  Oasis.Errors, Oasis.Effects, Oasis.Services, Oasis.Inject;
+  Oasis.Types, Oasis.Errors, Oasis.Effects, Oasis.Services, Oasis.Inject;
 
 type
   ICounter = interface
@@ -58,6 +58,9 @@ type
 
     [Test]
     procedure BuildGuarded_Wraps_PlainException_As_EOasisServiceFactoryError;
+
+    [Test]
+    procedure Reentrant_Destroy_Outside_Spinlock_Does_Not_Deadlock;
   end;
 
 implementation
@@ -341,6 +344,309 @@ begin
     procedure begin RObj.Get(ICounter); end,
     EOasisServiceFactoryError);
   Assert.IsTrue(Reg.Has(ICounter));
+end;
+
+type
+  TReenterOnDestroy = class(TInterfacedObject, ICounter)
+  strict private
+    FOnDestroy: TProc;
+  public
+    constructor Create(AOnDestroy: TProc);
+    destructor Destroy; override;
+    function Value: Integer;
+  end;
+
+  TReenterScope = class(TInterfacedObject, IEffectScope)
+  strict private
+    FOnDestroy: TProc;
+  public
+    constructor Create(AOnDestroy: TProc);
+    destructor Destroy; override;
+    function IsActive: Boolean;
+    function Add(AEffect: TEffectFn): TDisposer;
+    function AddCleanup(ACleanup: TDisposer): TDisposer;
+    procedure AddDisposable(AObj: IInterface);
+    procedure Dispose;
+  end;
+
+constructor TReenterOnDestroy.Create(AOnDestroy: TProc);
+begin
+  inherited Create;
+  FOnDestroy := AOnDestroy;
+end;
+
+destructor TReenterOnDestroy.Destroy;
+begin
+  if Assigned(FOnDestroy) then
+    FOnDestroy();
+  inherited Destroy;
+end;
+
+function TReenterOnDestroy.Value: Integer;
+begin
+  Result := 1;
+end;
+
+constructor TReenterScope.Create(AOnDestroy: TProc);
+begin
+  inherited Create;
+  FOnDestroy := AOnDestroy;
+end;
+
+destructor TReenterScope.Destroy;
+begin
+  if Assigned(FOnDestroy) then
+    FOnDestroy();
+  inherited Destroy;
+end;
+
+function TReenterScope.IsActive: Boolean;
+begin
+  Result := True;
+end;
+
+function TReenterScope.Add(AEffect: TEffectFn): TDisposer;
+begin
+  Result := nil;
+end;
+
+function TReenterScope.AddCleanup(ACleanup: TDisposer): TDisposer;
+begin
+  Result := nil;
+end;
+
+procedure TReenterScope.AddDisposable(AObj: IInterface);
+begin
+end;
+
+procedure TReenterScope.Dispose;
+begin
+end;
+
+procedure RunWithTimeout(const ALabel: string; AProc: TProc);
+var
+  LDone: TEvent;
+  LErr: string;
+  LThread: TThread;
+  LWait: TWaitResult;
+begin
+  LErr := '';
+  LDone := TEvent.Create(nil, True, False, '');
+  LThread := TThread.CreateAnonymousThread(
+    procedure
+    begin
+      try
+        try
+          AProc();
+        except
+          on E: Exception do
+            LErr := E.ClassName + ': ' + E.Message;
+        end;
+      finally
+        LDone.SetEvent;
+      end;
+    end);
+  LThread.FreeOnTerminate := False;
+  LThread.Start;
+  LWait := LDone.WaitFor(3000);
+  if LWait <> wrSignaled then
+  begin
+    { Skip WaitFor/Free on timeout so a deadlocked worker cannot hang the runner. }
+    Assert.Fail(ALabel + ' timed out after 3000ms (possible spinlock self-deadlock)');
+    Exit;
+  end;
+  LThread.WaitFor;
+  LThread.Free;
+  LDone.Free;
+  Assert.AreEqual('', LErr, ALabel + ' raised unexpected error: ' + LErr);
+end;
+
+function MakeReenterCounter(ARaw: TServiceRegistry; AHits: PInteger): ICounter;
+begin
+  Result := TReenterOnDestroy.Create(
+    procedure
+    begin
+      ARaw.Has(ICounter);
+      TInterlocked.Increment(AHits^);
+    end);
+end;
+
+function MakeReenterScope(ARaw: TServiceRegistry; AHits: PInteger): IEffectScope;
+begin
+  Result := TReenterScope.Create(
+    procedure
+    begin
+      ARaw.Has(ICounter);
+      TInterlocked.Increment(AHits^);
+    end);
+end;
+
+function MakeAddedGuard(AGuard: IInterface): TServiceAddedEvent;
+begin
+  Result :=
+    procedure(const AGUID: TGUID)
+    begin
+      if AGuard <> nil then
+        Exit;
+    end;
+end;
+
+function MakeRemovedGuard(AGuard: IInterface): TServiceRemovedEvent;
+begin
+  Result :=
+    procedure(const AGUID: TGUID)
+    begin
+      if AGuard <> nil then
+        Exit;
+    end;
+end;
+
+procedure RegisterReenter(const AR: IServiceRegistry; ARaw: TServiceRegistry; AHits: PInteger);
+begin
+  AR.Register(ICounter, MakeReenterCounter(ARaw, AHits));
+end;
+
+procedure SetAddedReenter(const AR: IServiceRegistry; ARaw: TServiceRegistry; AHits: PInteger);
+begin
+  AR.SetOnServiceAdded(MakeAddedGuard(MakeReenterCounter(ARaw, AHits)));
+end;
+
+procedure SetRemovedReenter(const AR: IServiceRegistry; ARaw: TServiceRegistry; AHits: PInteger);
+begin
+  AR.SetOnServiceRemoved(MakeRemovedGuard(MakeReenterCounter(ARaw, AHits)));
+end;
+
+procedure SetOwnerReenter(const AR: IServiceRegistry; ARaw: TServiceRegistry; AHits: PInteger);
+begin
+  AR.SetOwnerScope(MakeReenterScope(ARaw, AHits));
+end;
+
+procedure SetThreadOwnerReenter(ARaw: TServiceRegistry; AHits: PInteger);
+begin
+  ARaw.SetThreadOwnerScope(MakeReenterScope(ARaw, AHits));
+end;
+
+function MakeLoserFactory(ARaw: TServiceRegistry; ACalls, AHits: PInteger;
+  AStarted, ARelease: TEvent): TFunc<IInterface>;
+begin
+  Result :=
+    function: IInterface
+    begin
+      if TInterlocked.Increment(ACalls^) = 1 then
+      begin
+        AStarted.SetEvent;
+        ARelease.WaitFor(3000);
+        Result := MakeReenterCounter(ARaw, AHits);
+      end
+      else
+        Result := TCounter.Create(99);
+    end;
+end;
+
+procedure TServicesTests.Reentrant_Destroy_Outside_Spinlock_Does_Not_Deadlock;
+begin
+  RunWithTimeout('Services.RegisterEntry/Unregister/Handlers/Scopes',
+    procedure
+    var
+      RObj: TServiceRegistry;
+      R: IServiceRegistry;
+      LHits: Integer;
+    begin
+      LHits := 0;
+      RObj := TServiceRegistry.Create(nil);
+      R := RObj;
+
+      RegisterReenter(R, RObj, @LHits);
+      R.Register(ICounter, TCounter.Create(2));
+      Assert.AreEqual<Integer>(1, TInterlocked.CompareExchange(LHits, 0, 0), 'RegisterEntry overwrite');
+
+      RegisterReenter(R, RObj, @LHits);
+      Assert.IsTrue(R.Unregister(ICounter));
+      Assert.AreEqual<Integer>(2, TInterlocked.CompareExchange(LHits, 0, 0), 'Unregister');
+
+      SetAddedReenter(R, RObj, @LHits);
+      R.SetOnServiceAdded(nil);
+      Assert.AreEqual<Integer>(3, TInterlocked.CompareExchange(LHits, 0, 0), 'SetOnServiceAdded');
+
+      SetRemovedReenter(R, RObj, @LHits);
+      R.SetOnServiceRemoved(nil);
+      Assert.AreEqual<Integer>(4, TInterlocked.CompareExchange(LHits, 0, 0), 'SetOnServiceRemoved');
+
+      SetOwnerReenter(R, RObj, @LHits);
+      R.SetOwnerScope(nil);
+      Assert.AreEqual<Integer>(5, TInterlocked.CompareExchange(LHits, 0, 0), 'SetOwnerScope');
+
+      SetThreadOwnerReenter(RObj, @LHits);
+      SetThreadOwnerReenter(RObj, @LHits);
+      Assert.AreEqual<Integer>(6, TInterlocked.CompareExchange(LHits, 0, 0), 'SetThreadOwnerScope overwrite');
+      RObj.SetThreadOwnerScope(nil);
+      Assert.AreEqual<Integer>(7, TInterlocked.CompareExchange(LHits, 0, 0), 'SetThreadOwnerScope remove');
+    end);
+
+  RunWithTimeout('Services.Resolve.LazySingleton.LoserRelease',
+    procedure
+    var
+      RObj: TServiceRegistry;
+      R: IServiceRegistry;
+      LStarted, LRelease, LLoserDone: TEvent;
+      LCalls, LHits: Integer;
+      LWinner, LLoserRes: IInterface;
+      LLoserErr: string;
+      LLoserThread: TThread;
+      LWait: TWaitResult;
+    begin
+      LCalls := 0;
+      LHits := 0;
+      LLoserErr := '';
+      LStarted := TEvent.Create(nil, True, False, '');
+      LRelease := TEvent.Create(nil, True, False, '');
+      LLoserDone := TEvent.Create(nil, True, False, '');
+      RObj := TServiceRegistry.Create(nil);
+      R := RObj;
+      R.RegisterFactory(ICounter,
+        MakeLoserFactory(RObj, @LCalls, @LHits, LStarted, LRelease));
+      LLoserThread := TThread.CreateAnonymousThread(
+        procedure
+        begin
+          try
+            try
+              R.Resolve(ICounter, LLoserRes);
+            except
+              on E: Exception do
+                LLoserErr := E.ClassName + ': ' + E.Message;
+            end;
+          finally
+            LLoserDone.SetEvent;
+          end;
+        end);
+      LLoserThread.FreeOnTerminate := False;
+      LLoserThread.Start;
+      LWait := LStarted.WaitFor(3000);
+      if LWait <> wrSignaled then
+      begin
+        LRelease.SetEvent;
+        Assert.Fail('Resolve loser factory did not start within 3000ms');
+        Exit;
+      end;
+      Assert.IsTrue(R.Resolve(ICounter, LWinner));
+      Assert.AreEqual<Integer>(99, (LWinner as ICounter).Value);
+      LRelease.SetEvent;
+      LWait := LLoserDone.WaitFor(3000);
+      if LWait <> wrSignaled then
+      begin
+        { Skip WaitFor/Free on timeout so a deadlocked loser cannot hang the runner. }
+        Assert.Fail('Resolve loser thread timed out after 3000ms (possible spinlock self-deadlock)');
+        Exit;
+      end;
+      LLoserThread.WaitFor;
+      LLoserThread.Free;
+      LLoserDone.Free;
+      LRelease.Free;
+      LStarted.Free;
+      Assert.AreEqual('', LLoserErr);
+      Assert.AreEqual<Integer>(99, (LLoserRes as ICounter).Value);
+      Assert.AreEqual<Integer>(1, TInterlocked.CompareExchange(LHits, 0, 0), 'Resolve losing build');
+    end);
 end;
 
 initialization

@@ -65,6 +65,10 @@ type
     procedure OnServiceRemoved(const AGUID: TGUID);
     function  ResolvePluginBinding(const ASource: string;
       out ALoader: IPluginLoader; out AFactory: TPluginFactory): IPlugin;
+    function  TryResolveAndReadPlugin(const ASource: string;
+      out ALoader: IPluginLoader; out AFactory: TPluginFactory;
+      out APlugin: IPlugin; out APluginName: string;
+      out AErrMsg: string): Boolean;
   public
     constructor Create;
     destructor Destroy; override;
@@ -666,37 +670,53 @@ begin
   end;
 end;
 
+function THost.TryResolveAndReadPlugin(const ASource: string;
+  out ALoader: IPluginLoader; out AFactory: TPluginFactory;
+  out APlugin: IPlugin; out APluginName: string;
+  out AErrMsg: string): Boolean;
+begin
+  ALoader := nil;
+  AFactory := nil;
+  APlugin := nil;
+  APluginName := '';
+  AErrMsg := '';
+  APlugin := ResolvePluginBinding(ASource, ALoader, AFactory);
+  try
+    APluginName := APlugin.PluginName;
+    if APluginName <> '' then
+      UniqueString(APluginName);
+    Result := True;
+  except
+    on E: Exception do
+    begin
+      APlugin := nil;
+      if E.ClassType = EOasisLoaderError then
+        AErrMsg := E.Message
+      else
+        AErrMsg := Format('Plugin "%s" metadata failed (%s: %s)',
+          [ASource, E.ClassName, E.Message]);
+      if AErrMsg <> '' then
+        UniqueString(AErrMsg);
+      Result := False;
+    end;
+  end;
+end;
+
 procedure THost.Mount(const ASource: string);
 var
   LPlugin: IPlugin;
   LLoader: IPluginLoader;
   LFactory: TPluginFactory;
   LBinding: TLoadedBinding;
-  LFailed: Boolean;
   LErrMsg: string;
 begin
   CheckOwnerThread;
   if FShuttingDown then
     raise EOasisError.Create('Host has been shut down');
-  LPlugin := ResolvePluginBinding(ASource, LLoader, LFactory);
-  LFailed := False;
-  LErrMsg := '';
-  try
-    LBinding.PluginName := LPlugin.PluginName;
-  except
-    on E: Exception do
-    begin
-      LFailed := True;
-      if E.ClassType = EOasisLoaderError then
-        LErrMsg := E.Message
-      else
-        LErrMsg := Format('Plugin "%s" metadata failed (%s: %s)',
-          [ASource, E.ClassName, E.Message]);
-    end;
-  end;
-  if LFailed then
+  LBinding := Default(TLoadedBinding);
+  if not TryResolveAndReadPlugin(ASource, LLoader, LFactory, LPlugin,
+    LBinding.PluginName, LErrMsg) then
   begin
-    LPlugin := nil;
     if LLoader <> nil then
     try
       LLoader.Unload(LFactory);
@@ -713,10 +733,13 @@ end;
 
 function THost.DetachPlugin(const APluginName: string;
   out ABindings: TArray<TLoadedBinding>): Boolean;
+const
+  CMaxUnloadPasses = 1024;
 var
-  I, LCount: Integer;
+  I, LCount, LPasses: Integer;
 begin
   Result := False;
+  SetLength(ABindings, 0);
 
   FPendingLock.Enter;
   try
@@ -736,8 +759,22 @@ begin
     FPendingLock.Leave;
   end;
 
-  if FRoot.Unload(APluginName) then
+  LPasses := 0;
+  while LPasses < CMaxUnloadPasses do
+  begin
+    if not FRoot.Unload(APluginName) then
+      Break;
     Result := True;
+    Inc(LPasses);
+  end;
+  if FRoot.PluginState(APluginName) <> fsDisposed then
+  begin
+    if LPasses >= CMaxUnloadPasses then
+      raise EOasisError.CreateFmt(
+        'Plugin "%s" exceeded max unload passes (%d) without reaching fsDisposed',
+        [APluginName, CMaxUnloadPasses]);
+    Exit;
+  end;
 
   for I := FMounted.Count - 1 downto 0 do
     if SameText(FMounted[I].PluginName, APluginName) then
@@ -747,7 +784,6 @@ begin
     end;
 
   LCount := 0;
-  SetLength(ABindings, 0);
   for I := FLoaded.Count - 1 downto 0 do
     if SameText(FLoaded[I].PluginName, APluginName) then
     begin

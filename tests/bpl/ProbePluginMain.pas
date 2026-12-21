@@ -50,7 +50,46 @@ type
     property Marker: Integer read FMarker;
   end;
 
+  TBplProbeException = class(Exception);
+
+  TRaisingCtorProbeFactory = class(TOasisPluginFactory)
+  public
+    constructor Create;
+    function CreatePlugin: IPlugin; override;
+  end;
+
+  TRaisingNameProbePlugin = class(TOasisPlugin)
+  public
+    constructor Create;
+    function PluginName: string; override;
+    procedure Apply(const Ctx: IContext); override;
+  end;
+
+  TRaisingNameProbeFactory = class(TOasisPluginFactory)
+  public
+    function CreatePlugin: IPlugin; override;
+  end;
+
+  TDupNameProbePlugin = class(TOasisPlugin)
+  public
+    constructor Create;
+    procedure Apply(const Ctx: IContext); override;
+  end;
+
+  TDupNameProbeFactoryA = class(TOasisPluginFactory)
+  public
+    function CreatePlugin: IPlugin; override;
+  end;
+
+  TDupNameProbeFactoryB = class(TOasisPluginFactory)
+  public
+    function CreatePlugin: IPlugin; override;
+  end;
+
 implementation
+
+uses
+  Oasis.Events;
 
 type
   TProbeCounters = packed record
@@ -177,12 +216,90 @@ begin
   Result := TProbePlugin.Create;
 end;
 
+{ TRaisingCtorProbeFactory }
+
+constructor TRaisingCtorProbeFactory.Create;
+begin
+  inherited Create;
+  raise TBplProbeException.Create('probe ctor boom');
+end;
+
+function TRaisingCtorProbeFactory.CreatePlugin: IPlugin;
+begin
+  Result := nil;
+end;
+
+{ TRaisingNameProbePlugin }
+
+constructor TRaisingNameProbePlugin.Create;
+begin
+  inherited Create('raising-name-probe');
+end;
+
+function TRaisingNameProbePlugin.PluginName: string;
+begin
+  raise TBplProbeException.Create('probe name boom');
+end;
+
+procedure TRaisingNameProbePlugin.Apply(const Ctx: IContext);
+begin
+end;
+
+{ TRaisingNameProbeFactory }
+
+function TRaisingNameProbeFactory.CreatePlugin: IPlugin;
+begin
+  Result := TRaisingNameProbePlugin.Create;
+end;
+
+{ TDupNameProbePlugin }
+
+constructor TDupNameProbePlugin.Create;
+begin
+  inherited Create('dup-probe-bpl');
+end;
+
+procedure TDupNameProbePlugin.Apply(const Ctx: IContext);
+var
+  LEvents: IEventBus;
+begin
+  LEvents := Ctx.Events;
+  LEvents.Emit('probe.dup.applied', []);
+  Ctx.Effects.AddCleanup(
+    procedure
+    begin
+      LEvents.Emit('probe.dup.cleanup', []);
+    end);
+end;
+
+{ TDupNameProbeFactoryA }
+
+function TDupNameProbeFactoryA.CreatePlugin: IPlugin;
+begin
+  Result := TDupNameProbePlugin.Create;
+end;
+
+{ TDupNameProbeFactoryB }
+
+function TDupNameProbeFactoryB.CreatePlugin: IPlugin;
+begin
+  Result := TDupNameProbePlugin.Create;
+end;
+
 initialization
   System.Classes.RegisterClass(TProbePluginFactory);
   System.Classes.RegisterClass(TRefCountedProbeFactory);
   System.Classes.RegisterClass(TNoZeroArgFactory);
+  System.Classes.RegisterClass(TRaisingCtorProbeFactory);
+  System.Classes.RegisterClass(TRaisingNameProbeFactory);
+  System.Classes.RegisterClass(TDupNameProbeFactoryA);
+  System.Classes.RegisterClass(TDupNameProbeFactoryB);
 
 finalization
+  System.Classes.UnregisterClass(TDupNameProbeFactoryB);
+  System.Classes.UnregisterClass(TDupNameProbeFactoryA);
+  System.Classes.UnregisterClass(TRaisingNameProbeFactory);
+  System.Classes.UnregisterClass(TRaisingCtorProbeFactory);
   System.Classes.UnregisterClass(TNoZeroArgFactory);
   System.Classes.UnregisterClass(TRefCountedProbeFactory);
   System.Classes.UnregisterClass(TProbePluginFactory);

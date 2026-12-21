@@ -407,22 +407,28 @@ begin
 end;
 
 procedure TEventBus.SetOwnerScope(AScope: IEffectScope);
+var
+  LOld: IEffectScope;
 begin
   FLock.Enter;
   try
+    LOld := FOwner;
     FOwner := AScope;
   finally
     FLock.Leave;
   end;
+  LOld := nil;
 end;
 
 procedure TEventBus.SetThreadOwnerScope(AScope: IEffectScope);
 var
   LThreadID: TThreadID;
+  LOldOwner: IEffectScope;
 begin
   LThreadID := TThread.CurrentThread.ThreadID;
   FLock.Enter;
   try
+    FThreadOwners.TryGetValue(LThreadID, LOldOwner);
     if AScope <> nil then
       FThreadOwners.AddOrSetValue(LThreadID, AScope)
     else
@@ -430,6 +436,7 @@ begin
   finally
     FLock.Leave;
   end;
+  LOldOwner := nil;
 end;
 
 procedure TEventBus.Emit(const AEvent: TEventKey; const AArgs: array of const);

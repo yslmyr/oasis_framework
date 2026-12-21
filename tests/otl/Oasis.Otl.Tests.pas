@@ -3,7 +3,7 @@
 interface
 
 uses
-  DUnitX.TestFramework, System.SysUtils, System.SyncObjs,
+  DUnitX.TestFramework, System.SysUtils, System.Classes, System.SyncObjs,
   Oasis.Types, Oasis.Errors, Oasis.Effects, Oasis.Events, Oasis.Context, Oasis.OtlEvents;
 
 type
@@ -36,6 +36,9 @@ type
 
     [Test]
     procedure OnAsync_NilHandler_Raises_EOasisError;
+
+    [Test]
+    procedure Reentrant_OwnerScope_Destroy_Does_Not_Deadlock;
   end;
 
 implementation
@@ -252,6 +255,140 @@ begin
   finally
     LScope.Dispose;
   end;
+end;
+
+type
+  TReenterOtlScope = class(TInterfacedObject, IEffectScope)
+  strict private
+    FOnDestroy: TProc;
+  public
+    constructor Create(AOnDestroy: TProc);
+    destructor Destroy; override;
+    function IsActive: Boolean;
+    function Add(AEffect: TEffectFn): TDisposer;
+    function AddCleanup(ACleanup: TDisposer): TDisposer;
+    procedure AddDisposable(AObj: IInterface);
+    procedure Dispose;
+  end;
+
+constructor TReenterOtlScope.Create(AOnDestroy: TProc);
+begin
+  inherited Create;
+  FOnDestroy := AOnDestroy;
+end;
+
+destructor TReenterOtlScope.Destroy;
+begin
+  if Assigned(FOnDestroy) then
+    FOnDestroy();
+  inherited Destroy;
+end;
+
+function TReenterOtlScope.IsActive: Boolean;
+begin
+  Result := True;
+end;
+
+function TReenterOtlScope.Add(AEffect: TEffectFn): TDisposer;
+begin
+  Result := nil;
+end;
+
+function TReenterOtlScope.AddCleanup(ACleanup: TDisposer): TDisposer;
+begin
+  Result := nil;
+end;
+
+procedure TReenterOtlScope.AddDisposable(AObj: IInterface);
+begin
+end;
+
+procedure TReenterOtlScope.Dispose;
+begin
+end;
+
+procedure RunOtlTestWithTimeout(const ALabel: string; AProc: TProc);
+var
+  LDone: TEvent;
+  LErr: string;
+  LThread: TThread;
+  LWait: TWaitResult;
+begin
+  LErr := '';
+  LDone := TEvent.Create(nil, True, False, '');
+  LThread := TThread.CreateAnonymousThread(
+    procedure
+    begin
+      try
+        try
+          AProc();
+        except
+          on E: Exception do
+            LErr := E.ClassName + ': ' + E.Message;
+        end;
+      finally
+        LDone.SetEvent;
+      end;
+    end);
+  LThread.FreeOnTerminate := False;
+  LThread.Start;
+  LWait := LDone.WaitFor(3000);
+  if LWait <> wrSignaled then
+  begin
+    { Skip WaitFor/Free on timeout so a deadlocked worker cannot hang the runner. }
+    Assert.Fail(ALabel + ' timed out after 3000ms (possible spinlock self-deadlock)');
+    Exit;
+  end;
+  LThread.WaitFor;
+  LThread.Free;
+  LDone.Free;
+  Assert.AreEqual('', LErr, ALabel + ' raised unexpected error: ' + LErr);
+end;
+
+function MakeReenterOtlScope(ABus: TAsyncEventBus; AHits: PInteger): IEffectScope;
+begin
+  Result := TReenterOtlScope.Create(
+    procedure
+    begin
+      ABus.Emit('reenter', []);
+      ABus.Parallel('reenter', []);
+      TInterlocked.Increment(AHits^);
+    end);
+end;
+
+procedure SetAsyncOwnerReenter(ABus: TAsyncEventBus; AHits: PInteger);
+begin
+  ABus.SetOwnerScope(MakeReenterOtlScope(ABus, AHits));
+end;
+
+procedure SetAsyncThreadOwnerReenter(ABus: TAsyncEventBus; AHits: PInteger);
+begin
+  ABus.SetThreadOwnerScope(MakeReenterOtlScope(ABus, AHits));
+end;
+
+procedure TOtlEventsTests.Reentrant_OwnerScope_Destroy_Does_Not_Deadlock;
+begin
+  RunOtlTestWithTimeout('OtlEvents.SetOwnerScope/SetThreadOwnerScope',
+    procedure
+    var
+      LBusObj: TAsyncEventBus;
+      LBus: IAsyncEventBus;
+      LHits: Integer;
+    begin
+      LHits := 0;
+      LBusObj := TAsyncEventBus.Create(nil, nil);
+      LBus := LBusObj;
+
+      SetAsyncOwnerReenter(LBusObj, @LHits);
+      LBus.SetOwnerScope(nil);
+      Assert.AreEqual<Integer>(1, TInterlocked.CompareExchange(LHits, 0, 0), 'SetOwnerScope');
+
+      SetAsyncThreadOwnerReenter(LBusObj, @LHits);
+      SetAsyncThreadOwnerReenter(LBusObj, @LHits);
+      Assert.AreEqual<Integer>(2, TInterlocked.CompareExchange(LHits, 0, 0), 'SetThreadOwnerScope overwrite');
+      LBusObj.SetThreadOwnerScope(nil);
+      Assert.AreEqual<Integer>(3, TInterlocked.CompareExchange(LHits, 0, 0), 'SetThreadOwnerScope remove');
+    end);
 end;
 
 initialization

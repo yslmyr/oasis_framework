@@ -120,24 +120,30 @@ begin
 end;
 
 procedure TAsyncEventBus.SetOwnerScope(AScope: IEffectScope);
+var
+  LOld: IEffectScope;
 begin
   inherited SetOwnerScope(AScope);   { update sync listeners' owner }
   FAsyncLock.Enter;
   try
+    LOld := FAsyncOwner;
     FAsyncOwner := AScope;           { update async listeners' owner too }
   finally
     FAsyncLock.Leave;
   end;
+  LOld := nil;
 end;
 
 procedure TAsyncEventBus.SetThreadOwnerScope(AScope: IEffectScope);
 var
   LThreadID: TThreadID;
+  LOldOwner: IEffectScope;
 begin
   inherited SetThreadOwnerScope(AScope);
   LThreadID := TThread.CurrentThread.ThreadID;
   FAsyncLock.Enter;
   try
+    FAsyncThreadOwners.TryGetValue(LThreadID, LOldOwner);
     if AScope <> nil then
       FAsyncThreadOwners.AddOrSetValue(LThreadID, AScope)
     else
@@ -145,6 +151,7 @@ begin
   finally
     FAsyncLock.Leave;
   end;
+  LOldOwner := nil;
 end;
 
 function TAsyncEventBus.AppendAsync(const AEvent: TEventKey;

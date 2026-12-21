@@ -168,6 +168,8 @@ var
   LRef: Integer;
   LSlot: IBplFactorySlot;
   LEntry: TBplEntry;
+  LFailed: Boolean;
+  LErrMsg: string;
 begin
   { source grammar: '<path-to-bpl>' or '<path>;factory=<ClassName>' - see the
     multi-BPL protocol note in Oasis.BplContract. Windows filenames can legally
@@ -217,6 +219,9 @@ begin
       'Factory class "%s" is not owned by BPL "%s"',
       [LFactoryName, LPath]);
   end;
+  LObj := nil;
+  LFailed := False;
+  LErrMsg := '';
   { Invariant (b): close TRttiContext strictly before any UnloadPackage call. }
   try
     LCtx := TRttiContext.Create;
@@ -231,18 +236,25 @@ begin
       LCtx.Free;
     end;
   except
-    on E: EOasisLoaderError do
-    begin
-      UnloadPackage(LHandle);
-      raise;
-    end;
     on E: Exception do
     begin
-      UnloadPackage(LHandle);
-      raise EOasisLoaderError.CreateFmt(
-        'BPL "%s" factory "%s" constructor failed (%s: %s)',
-        [LPath, LFactoryName, E.ClassName, E.Message]);
+      LFailed := True;
+      if E.ClassType = EOasisLoaderError then
+      begin
+        LErrMsg := E.Message;
+        if LErrMsg <> '' then
+          UniqueString(LErrMsg);
+      end
+      else
+        LErrMsg := Format(
+          'BPL "%s" factory "%s" constructor failed (%s: %s)',
+          [LPath, LFactoryName, E.ClassName, E.Message]);
     end;
+  end;
+  if LFailed then
+  begin
+    UnloadPackage(LHandle);
+    raise EOasisLoaderError.Create(LErrMsg);
   end;
   if (LObj = nil) or (not Supports(LObj, IOasisPluginFactory, LFact)) then
   begin
@@ -264,6 +276,8 @@ begin
 
   LSlot := nil;
   LEntry := Default(TBplEntry);
+  LFailed := False;
+  LErrMsg := '';
   try
     LSlot := TBplFactorySlot.Create(LFact, LOwnedObj);
     { Invariant (a): drop stack LFact immediately before MakeSlotFactory/Add. }
@@ -279,18 +293,36 @@ begin
     end;
     Result := LEntry.Factory;
   except
-    LFact := nil;
-    if LSlot = nil then
-      FreeAndNil(LOwnedObj)
-    else
+    on E: Exception do
     begin
-      LEntry.Factory := nil;
-      LEntry.Slot := nil;
-      LSlot.Detach;
-      LSlot := nil;
+      LFailed := True;
+      if E.ClassType = EOasisLoaderError then
+      begin
+        LErrMsg := E.Message;
+        if LErrMsg <> '' then
+          UniqueString(LErrMsg);
+      end
+      else
+        LErrMsg := Format(
+          'BPL "%s" factory "%s" registration failed (%s: %s)',
+          [LPath, LFactoryName, E.ClassName, E.Message]);
+      LFact := nil;
+      if LSlot = nil then
+        FreeAndNil(LOwnedObj)
+      else
+      begin
+        LEntry.Factory := nil;
+        LEntry.Slot := nil;
+        LSlot.Detach;
+        LSlot := nil;
+      end;
     end;
+  end;
+  if LFailed then
+  begin
+    Result := nil;
     UnloadPackage(LHandle);
-    raise;
+    raise EOasisLoaderError.Create(LErrMsg);
   end;
 end;
 
