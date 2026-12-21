@@ -316,11 +316,13 @@ function TContext.Effects: IEffectScope;
 var
   LActive: IEffectScope;
 begin
-  LActive := FActiveFiber;
-  if (LActive <> nil) and (OasisCurrentThreadID = FOwnerThreadID) then
-    Result := LActive
-  else
-    Result := FContextEffects;
+  if OasisCurrentThreadID = FOwnerThreadID then
+  begin
+    LActive := FActiveFiber;
+    if LActive <> nil then
+      Exit(LActive);
+  end;
+  Result := FContextEffects;
 end;
 
 function TContext.Services: IServiceRegistry;

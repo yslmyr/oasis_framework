@@ -38,30 +38,21 @@ type
   /// <summary>Strongly-typed event bridge listener carrying the payload internally as TValue.</summary>
   TValueHandler = reference to procedure(const AValue: TValue);
 
-  /// <summary>Delphi/Oasis truthiness: TValue.Empty, False, nil object, and nil interface are falsy; 0 and '' are truthy.</summary>
+  /// <summary>Delphi/Oasis truthiness: TValue.Empty (incl. nil TClass/Pointer/method/dynarray), False (Boolean, ByteBool/WordBool/LongBool, Variant False/0/Unassigned), nil object, and nil interface are falsy; Integer(0), '', and Variant(Null) are truthy.</summary>
 function OasisIsTruthy(const AValue: TValue): Boolean;
 implementation
 
-uses
-  System.TypInfo;
-
 function OasisIsTruthy(const AValue: TValue): Boolean;
 begin
-  case AValue.Kind of
-    tkUnknown:
-      Result := False;
-    tkEnumeration:
-      if AValue.TypeInfo = System.TypeInfo(Boolean) then
-        Result := AValue.AsBoolean
-      else
-        Result := True;
-    tkClass:
-      Result := AValue.AsObject <> nil;
-    tkInterface:
-      Result := AValue.AsInterface <> nil;
-  else
-    Result := True;
-  end;
+  if AValue.IsEmpty then
+    Exit(False);
+  if AValue.IsType<Boolean> then
+    Exit(AValue.AsBoolean);
+  if AValue.IsObject then
+    Exit(AValue.AsObject <> nil);
+  if AValue.IsType<IInterface> then
+    Exit(AValue.AsType<IInterface> <> nil);
+  Result := True;
 end;
 
 end.

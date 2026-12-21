@@ -291,10 +291,8 @@ begin
     LFact._Release;
     LOwnedObj := nil;
   end
-  else if LRef <= 0 then
-    LOwnedObj := LObj
   else
-    LOwnedObj := nil;
+    LOwnedObj := LObj;
 
   LSlot := nil;
   LEntry := Default(TBplEntry);

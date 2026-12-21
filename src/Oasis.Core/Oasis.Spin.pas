@@ -79,7 +79,7 @@ uses
 procedure SpinBackoff(var ASpins: Integer);
 begin
   Inc(ASpins);
-  if ASpins <= 16 then
+  if ASpins <= 32 then
   begin
     {$IFDEF MSWINDOWS}
     SwitchToThread;
@@ -87,7 +87,7 @@ begin
     TThread.Yield;
     {$ENDIF}
   end
-  else if ASpins <= 64 then
+  else if ASpins <= 256 then
     Sleep(0)
   else
     Sleep(1);

@@ -54,13 +54,23 @@ type
     procedure Unload(const AFactory: TPluginFactory);
   end;
 
-/// <summary>Finds a public or published parameterless Create constructor starting from the most-derived class without allowing a base ctor to shadow derived ctors.</summary>
+/// <summary>Finds an RTTI-visible public or published parameterless Create constructor starting from the most-derived class without allowing a base ctor to shadow RTTI-visible derived Create ctors. Constructors invisible to RTTI (e.g. default-RTTI private/protected ctors or ctors not named Create) are not seen and fall through to TObject.Create.</summary>
 function FindZeroArgCtor(const AType: TRttiType): TRttiMethod;
 
 implementation
 
 uses
-  System.TypInfo, System.Generics.Defaults;
+  System.TypInfo, System.Generics.Defaults, System.Character;
+
+function IsBlankName(const AName: string): Boolean;
+var
+  C: Char;
+begin
+  for C in AName do
+    if not C.IsWhiteSpace then
+      Exit(False);
+  Result := True;
+end;
 
 function FindZeroArgCtor(const AType: TRttiType): TRttiMethod;
 var
@@ -69,8 +79,11 @@ var
   LHasAnyCtor: Boolean;
 begin
   { BC-5(4): Walk from the most-derived class upward so a base parameterless
-    constructor cannot shadow a derived parameterized or non-public constructor.
-    Only mvPublic/mvPublished parameterless constructors are accepted. }
+    constructor cannot shadow a derived RTTI-visible parameterized or non-public
+    Create constructor. Only mvPublic/mvPublished parameterless Create constructors
+    are accepted. Note: constructors without RTTI (default-RTTI private/protected
+    ctors or ctors not named Create) are invisible to GetDeclaredMethods and fall
+    through to TObject.Create. }
   Result := nil;
   LClassType := AType;
   while LClassType <> nil do
@@ -114,7 +127,7 @@ var
   LCtx: TRttiContext;
   LClass: TInterfacedClass;
 begin
-  if AName.Trim = '' then
+  if IsBlankName(AName) then
     raise EOasisLoaderError.Create('Plugin name cannot be empty');
   if AClass = nil then
     raise EOasisLoaderError.Create('Plugin class cannot be nil');
@@ -159,7 +172,7 @@ end;
 
 procedure TInProcPluginLoader.Register(const AName: string; AFactory: TPluginFactory);
 begin
-  if AName.Trim = '' then
+  if IsBlankName(AName) then
     raise EOasisLoaderError.Create('Plugin name cannot be empty');
   if not Assigned(AFactory) then
     raise EOasisLoaderError.Create('Plugin factory cannot be nil');

@@ -74,6 +74,7 @@ type
       out ARollback: TLoadedBinding; out ANeedRollback: Boolean);
     procedure RescanPendingInner;
     procedure RescanPending;
+    procedure CascadeServiceRemovedInner(const AGUID: TGUID);
     procedure CascadeServiceRemoved(const AGUID: TGUID);
     procedure OnServiceAdded(const AGUID: TGUID);
     procedure OnServiceRemoved(const AGUID: TGUID);
@@ -104,7 +105,7 @@ type
     /// <summary>
     /// Unmounts a plugin (pending, active, or failed) and unloads any loader
     /// package binding created via Mount(ASource) after its fiber drops refs
-    /// (deferred until the outermost Mount/RescanPending returns when called inside Apply).
+    /// (deferred until the outermost Mount/RescanPending/CascadeServiceRemoved returns when called inside Apply or service-removal cascade).
     /// </summary>
     function  Unload(const APluginName: string): Boolean;
     /// <summary>
@@ -485,7 +486,10 @@ begin
     begin
       LFailed := True;
       if E.ClassType = EOasisLoaderError then
-        LErrMsg := E.Message
+      begin
+        LErrMsg := E.Message;
+        UniqueString(LErrMsg);
+      end
       else
         LErrMsg := Format('Loader "%s" failed for "%s" (%s: %s)',
           [LMatched.Kind, ASource, E.ClassName, E.Message]);
@@ -649,7 +653,7 @@ begin
     GHostReconcileDispatcher.Schedule(Self);
 end;
 
-procedure THost.CascadeServiceRemoved(const AGUID: TGUID);
+procedure THost.CascadeServiceRemovedInner(const AGUID: TGUID);
 var
   LSnap: TList<IPlugin>;
   I: Integer;
@@ -659,12 +663,13 @@ var
   LDeps: TArray<TGUID>;
   LState: TFiberState;
 begin
-  if FShuttingDown or (FMounted.Count = 0) then
-    Exit;
   { Snapshot then act outside any list mutation: Unload disposes the dependent's
     fiber, which unregisters ITS services, re-entering this handler (deeper
-    cascade levels). Single-threaded by contract. }
+    cascade levels). Single-threaded by contract. Wrap in FActivateDepth so a
+    nested Host.Unload inside a dependent's cleanup defers Loader.Unload until
+    LSnap/LPlugin are released after the outermost frame returns (L-1). }
   LSnap := TList<IPlugin>.Create;
+  Inc(FActivateDepth);
   try
     for I := 0 to FMounted.Count - 1 do
       LSnap.Add(FMounted[I]);
@@ -717,8 +722,19 @@ begin
         end;
     end;
   finally
+    LPlugin := nil;
     LSnap.Free;
+    Dec(FActivateDepth);
   end;
+end;
+
+procedure THost.CascadeServiceRemoved(const AGUID: TGUID);
+begin
+  if FShuttingDown or (FMounted.Count = 0) then
+    Exit;
+  CascadeServiceRemovedInner(AGUID);
+  if FActivateDepth = 0 then
+    FlushDeferredUnloads;
 end;
 
 procedure THost.OnServiceRemoved(const AGUID: TGUID);
@@ -880,6 +896,7 @@ var
   LFailedEntry: TFailedEntry;
   LPluginName, LErrMsg: string;
   LEnteredRoot, LMountedOk, LCanRollback: Boolean;
+  LPreExistingState: TFiberState;
   I, LPasses: Integer;
 begin
   ARollback := Default(TLoadedBinding);
@@ -901,6 +918,7 @@ begin
   LBinding.Loader := LLoader;
   LBinding.Factory := LFactory;
   FLoaded.Add(LBinding);
+  LPreExistingState := FRoot.PluginState(LPluginName);
   Inc(FActivateDepth);
   try
     LMountedOk := MountPluginInternal(LPlugin, LEnteredRoot, LPluginName);
@@ -912,14 +930,30 @@ begin
     LCanRollback := not LEnteredRoot;
     if LEnteredRoot then
     begin
-      { Use captured LPluginName (never re-invoke a possibly throwing
-        LPlugin.PluginName) and require fsDisposed before rolling back FLoaded
-        or unloading the loader binding (M-R2-1, BC-5(1)). }
-      LPasses := 0;
-      while (LPasses < CMaxUnloadPasses) and FRoot.Unload(LPluginName) do
-        Inc(LPasses);
-      FMounted.Remove(LPlugin);
-      LCanRollback := FRoot.PluginState(LPluginName) = fsDisposed;
+      if LPreExistingState = fsDisposed then
+      begin
+        { No pre-existing sibling in FRoot: drain all entries for LPluginName
+          and require fsDisposed before rolling back FLoaded/BPL (M-R2-1, BC-5(1)). }
+        LPasses := 0;
+        while (LPasses < CMaxUnloadPasses) and FRoot.Unload(LPluginName) do
+          Inc(LPasses);
+        FMounted.Remove(LPlugin);
+        LCanRollback := FRoot.PluginState(LPluginName) = fsDisposed;
+      end
+      else
+      begin
+        { Pre-existing same-name sibling exists in FRoot (L-3): never drain-unload
+          the sibling. If this failed mount appended a tail fsFailed entry (when
+          pre-existing state was not fsFailed), unload only that single tail entry;
+          roll back this binding only if that tail entry was removed and the sibling
+          is not fsUnloading (preserves Test #8 Case B gate). }
+        FMounted.Remove(LPlugin);
+        LCanRollback := False;
+        if (LPreExistingState <> fsFailed) and
+           (FRoot.PluginState(LPluginName) = fsFailed) and
+           FRoot.Unload(LPluginName) then
+          LCanRollback := FRoot.PluginState(LPluginName) <> fsUnloading;
+      end;
     end;
     if LCanRollback then
     begin

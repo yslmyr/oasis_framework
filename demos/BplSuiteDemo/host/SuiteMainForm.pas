@@ -156,7 +156,11 @@ begin
   FDestroying := True;
   if FHost <> nil then
   begin
-    FHost.Shutdown;
+    try
+      FHost.Shutdown;
+    except
+      on Exception do ;
+    end;
     FreeAndNil(FHost);
   end;
   FViews.Free;

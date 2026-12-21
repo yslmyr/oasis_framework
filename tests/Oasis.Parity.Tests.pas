@@ -51,9 +51,16 @@ type
 
     [Test]
     procedure PluginState_ReloadReturnsToActive;
+
+    { #4 truthiness contract }
+    [Test]
+    procedure OasisIsTruthy_Matches_Baseline_Semantics;
   end;
 
 implementation
+
+uses
+  System.Variants, System.Classes;
 
 type
   TNeedCfg = class(TOasisPlugin)
@@ -543,6 +550,126 @@ begin
     'reload remounts under a fresh entry');
   Assert.AreEqual(2, LRuns);
   Ctx.Dispose;
+end;
+
+{ TParityTests - truthiness contract }
+
+procedure TParityTests.OasisIsTruthy_Matches_Baseline_Semantics;
+var
+  LByteFalse, LByteTrue: ByteBool;
+  LWordFalse, LWordTrue: WordBool;
+  LLongFalse, LLongTrue: LongBool;
+  LV: Variant;
+  LCls: TClass;
+  LPtr: Pointer;
+  LMethod: TNotifyEvent;
+  LBytes: TArray<Byte>;
+  LObj: TObject;
+  LIntf: IInterface;
+  LScope: IEffectScope;
+  LBus: IEventBus;
+  LRes: TValue;
+begin
+  { Falsy cases matching baf0116 baseline }
+  Assert.IsFalse(OasisIsTruthy(TValue.Empty), 'TValue.Empty must be falsy');
+  Assert.IsFalse(OasisIsTruthy(TValue.From<Boolean>(False)), 'Boolean False must be falsy');
+
+  LByteFalse := False;
+  Assert.IsFalse(OasisIsTruthy(TValue.From<ByteBool>(LByteFalse)), 'ByteBool False must be falsy');
+  LWordFalse := False;
+  Assert.IsFalse(OasisIsTruthy(TValue.From<WordBool>(LWordFalse)), 'WordBool False must be falsy');
+  LLongFalse := False;
+  Assert.IsFalse(OasisIsTruthy(TValue.From<LongBool>(LLongFalse)), 'LongBool False must be falsy');
+
+  LV := Unassigned;
+  Assert.IsFalse(OasisIsTruthy(TValue.From<Variant>(LV)), 'Variant Unassigned must be falsy');
+  LV := 0;
+  Assert.IsFalse(OasisIsTruthy(TValue.From<Variant>(LV)), 'Variant 0 must be falsy');
+  LV := False;
+  Assert.IsFalse(OasisIsTruthy(TValue.From<Variant>(LV)), 'Variant False must be falsy');
+
+  LCls := nil;
+  Assert.IsFalse(OasisIsTruthy(TValue.From<TClass>(LCls)), 'nil TClass must be falsy');
+  LPtr := nil;
+  Assert.IsFalse(OasisIsTruthy(TValue.From<Pointer>(LPtr)), 'nil Pointer must be falsy');
+  LMethod := nil;
+  Assert.IsFalse(OasisIsTruthy(TValue.From<TNotifyEvent>(LMethod)), 'nil TNotifyEvent must be falsy');
+  LBytes := nil;
+  Assert.IsFalse(OasisIsTruthy(TValue.From<TArray<Byte>>(LBytes)), 'nil dynarray must be falsy');
+  LObj := nil;
+  Assert.IsFalse(OasisIsTruthy(TValue.From<TObject>(LObj)), 'nil TObject must be falsy');
+  LIntf := nil;
+  Assert.IsFalse(OasisIsTruthy(TValue.From<IInterface>(LIntf)), 'nil IInterface must be falsy');
+
+  { Truthy cases including mandatory Delphi semantics edge cases }
+  Assert.IsTrue(OasisIsTruthy(TValue.From<Boolean>(True)), 'Boolean True must be truthy');
+  LByteTrue := True;
+  Assert.IsTrue(OasisIsTruthy(TValue.From<ByteBool>(LByteTrue)), 'ByteBool True must be truthy');
+  LWordTrue := True;
+  Assert.IsTrue(OasisIsTruthy(TValue.From<WordBool>(LWordTrue)), 'WordBool True must be truthy');
+  LLongTrue := True;
+  Assert.IsTrue(OasisIsTruthy(TValue.From<LongBool>(LLongTrue)), 'LongBool True must be truthy');
+  LV := True;
+  Assert.IsTrue(OasisIsTruthy(TValue.From<Variant>(LV)), 'Variant True must be truthy');
+  LV := 1;
+  Assert.IsTrue(OasisIsTruthy(TValue.From<Variant>(LV)), 'Variant 1 must be truthy');
+  LV := Null;
+  Assert.IsTrue(OasisIsTruthy(TValue.From<Variant>(LV)), 'Variant Null must be truthy');
+  Assert.IsTrue(OasisIsTruthy(TValue.From<Integer>(0)), 'Integer 0 must be truthy');
+  Assert.IsTrue(OasisIsTruthy(TValue.From<string>('')), 'empty string must be truthy');
+  LCls := TObject;
+  Assert.IsTrue(OasisIsTruthy(TValue.From<TClass>(LCls)), 'non-nil TClass must be truthy');
+  LPtr := Pointer(1);
+  Assert.IsTrue(OasisIsTruthy(TValue.From<Pointer>(LPtr)), 'non-nil Pointer must be truthy');
+
+  LObj := TObject.Create;
+  try
+    Assert.IsTrue(OasisIsTruthy(TValue.From<TObject>(LObj)), 'live TObject must be truthy');
+  finally
+    LObj.Free;
+  end;
+  LIntf := TInterfacedObject.Create;
+  Assert.IsTrue(OasisIsTruthy(TValue.From<IInterface>(LIntf)), 'live IInterface must be truthy');
+  LIntf := nil;
+
+  { End-to-end Bail dispatch: falsy ByteBool, Variant(False), and nil TClass must not short-circuit }
+  LScope := TEffectScope.Create;
+  try
+    LBus := TEventBus.Create(LScope, nil);
+    LBus.OnBail('t',
+      function(const A: array of const): TValue
+      var
+        B: ByteBool;
+      begin
+        B := False;
+        Result := TValue.From<ByteBool>(B);
+      end);
+    LBus.OnBail('t',
+      function(const A: array of const): TValue
+      var
+        V: Variant;
+      begin
+        V := False;
+        Result := TValue.From<Variant>(V);
+      end);
+    LBus.OnBail('t',
+      function(const A: array of const): TValue
+      var
+        C: TClass;
+      begin
+        C := nil;
+        Result := TValue.From<TClass>(C);
+      end);
+    LBus.OnBail('t',
+      function(const A: array of const): TValue
+      begin
+        Result := 'won';
+      end);
+    LRes := LBus.Bail('t', []);
+    Assert.AreEqual('won', LRes.AsString);
+  finally
+    LScope.Dispose;
+  end;
 end;
 
 initialization

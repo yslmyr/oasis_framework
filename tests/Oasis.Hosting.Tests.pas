@@ -148,6 +148,12 @@ type
 
     [Test]
     procedure PumpMainThread_Isolates_Host_Reconcile_Exception_And_Aggregates;
+
+    [Test]
+    procedure CascadeServiceRemoved_ReentrantUnload_DefersLoaderUnloadUntilCascadeReturns;
+
+    [Test]
+    procedure MountSource_SameNameFailure_PreservesHealthySiblingAndRollsBackFailedBinding;
   end;
 
 implementation
@@ -3442,6 +3448,12 @@ begin
       procedure begin LInProc.Register(#$09' '#13#10, TGreeterPlugin); end,
       EOasisLoaderError);
     Assert.WillRaise(
+      procedure begin LInProc.Register(#$00A0, TGreeterPlugin); end,
+      EOasisLoaderError);
+    Assert.WillRaise(
+      procedure begin LInProc.Register(#$3000, TGreeterPlugin); end,
+      EOasisLoaderError);
+    Assert.WillRaise(
       procedure begin LInProc.Register('', LFactory); end,
       EOasisLoaderError);
     Assert.WillRaise(
@@ -3449,6 +3461,12 @@ begin
       EOasisLoaderError);
     Assert.WillRaise(
       procedure begin LInProc.Register(#$09' '#13#10, LFactory); end,
+      EOasisLoaderError);
+    Assert.WillRaise(
+      procedure begin LInProc.Register(#$00A0, LFactory); end,
+      EOasisLoaderError);
+    Assert.WillRaise(
+      procedure begin LInProc.Register(#$3000, LFactory); end,
       EOasisLoaderError);
   finally
     { Break Delphi shared $ActRec self-reference cycle before exiting. }
@@ -3540,6 +3558,126 @@ begin
     end;
     LCapture.Free;
     LTrace2.Free;
+  end;
+end;
+
+type
+  TCascadeDepUnloadPlugin = class(TOasisPlugin)
+  strict private
+    FOnDispose: TProc;
+  public
+    constructor Create(const AName: string; const AOnDispose: TProc);
+    procedure Apply(const Ctx: IContext); override;
+  end;
+
+constructor TCascadeDepUnloadPlugin.Create(const AName: string; const AOnDispose: TProc);
+begin
+  inherited Create(AName);
+  AddInject(IGreeter);
+  FOnDispose := AOnDispose;
+end;
+
+procedure TCascadeDepUnloadPlugin.Apply(const Ctx: IContext);
+var
+  LOnDispose: TProc;
+begin
+  LOnDispose := FOnDispose;
+  FOnDispose := nil;
+  Ctx.Effects.AddDisposable(TDisposableCallback.Create(LOnDispose));
+end;
+
+procedure THostTests.CascadeServiceRemoved_ReentrantUnload_DefersLoaderUnloadUntilCascadeReturns;
+var
+  Host: THost;
+  LUseSecond: Boolean;
+  LAlive, LUnloadCalls, LUnloadCallsInCleanup: Integer;
+  LVictimUnloadResult: Boolean;
+  LVictimStateInCleanup: TFiberState;
+begin
+  LUseSecond := False;
+  LAlive := 0;
+  LUnloadCalls := 0;
+  LUnloadCallsInCleanup := -1;
+  LVictimUnloadResult := False;
+  LVictimStateInCleanup := fsActive;
+  Host := THost.Create;
+  try
+    Host.Use(TGateProbeLoader.Create(Host, @LUseSecond, nil,
+      @LAlive, @LUnloadCalls, nil, nil, nil));
+    Host.Mount(TGreeterPlugin.Create);
+    Host.Mount('gate:victim');
+    Host.Mount(TCascadeDepUnloadPlugin.Create('dep',
+      procedure
+      begin
+        LVictimUnloadResult := Host.Unload('victim');
+        LUnloadCallsInCleanup := LUnloadCalls;
+        LVictimStateInCleanup := Host.PluginState('victim');
+      end));
+    Host.Start;
+    Assert.AreEqual(fsActive, Host.PluginState('greeter'));
+    Assert.AreEqual(fsActive, Host.PluginState('victim'));
+    Assert.AreEqual(fsActive, Host.PluginState('dep'));
+    Assert.AreEqual<Integer>(0, LUnloadCalls);
+
+    Assert.IsTrue(Host.Unload('greeter'));
+    Assert.IsTrue(LVictimUnloadResult, 'expected nested Host.Unload(victim) to succeed');
+    Assert.AreEqual<Integer>(0, LUnloadCallsInCleanup,
+      'Loader.Unload must be deferred until CascadeServiceRemoved returns');
+    Assert.AreEqual(fsDisposed, LVictimStateInCleanup);
+    Assert.AreEqual<Integer>(1, LUnloadCalls,
+      'deferred Loader.Unload must run once CascadeServiceRemoved returns');
+    Assert.AreEqual(fsDisposed, Host.PluginState('victim'));
+    Host.Shutdown;
+  finally
+    Host.Free;
+  end;
+end;
+
+procedure THostTests.MountSource_SameNameFailure_PreservesHealthySiblingAndRollsBackFailedBinding;
+var
+  Host: THost;
+  LUseSecond: Boolean;
+  LAlive, LUnloadCalls, LFailedEvents: Integer;
+  LFailedName: string;
+begin
+  LUseSecond := False;
+  LAlive := 0;
+  LUnloadCalls := 0;
+  LFailedEvents := 0;
+  LFailedName := '';
+  Host := THost.Create;
+  try
+    Host.Root.Events.On(EV_HOST_PLUGIN_FAILED,
+      procedure(const A: array of const)
+      begin
+        Inc(LFailedEvents);
+        if Length(A) >= 1 then
+          LFailedName := string(A[0].VUnicodeString);
+      end);
+    Host.Use(TGateProbeLoader.Create(Host, @LUseSecond, nil,
+      @LAlive, @LUnloadCalls, nil, nil, nil));
+    Host.Mount('gate:dup');
+    Assert.AreEqual(fsActive, Host.PluginState('dup'));
+    Assert.AreEqual<Integer>(0, LUnloadCalls);
+
+    LUseSecond := True;
+    Host.Mount('gate:dup');
+    Assert.AreEqual(fsActive, Host.PluginState('dup'),
+      'healthy same-name sibling A must stay fsActive when sibling B fails');
+    Assert.AreEqual<Integer>(1, LUnloadCalls,
+      'failed sibling B binding must roll back and call Loader.Unload');
+    Assert.AreEqual<Integer>(0, LAlive);
+    Assert.IsTrue(LFailedEvents >= 1, 'EV_HOST_PLUGIN_FAILED must fire for sibling B');
+    Assert.AreEqual('dup', LFailedName);
+    { FailedPlugins prunes names whose live state in FRoot is fsActive (sibling A). }
+    Assert.AreEqual<Integer>(0, Integer(Length(Host.FailedPlugins)));
+
+    Assert.IsTrue(Host.Unload('dup'));
+    Assert.AreEqual(fsDisposed, Host.PluginState('dup'));
+    Assert.AreEqual<Integer>(2, LUnloadCalls);
+    Host.Shutdown;
+  finally
+    Host.Free;
   end;
 end;
 
