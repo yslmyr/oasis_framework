@@ -39,6 +39,15 @@ type
 
     [Test]
     procedure Reentrant_OwnerScope_Destroy_Does_Not_Deadlock;
+
+    [Test]
+    procedure BubbleAsync_False_By_Default_Does_Not_Bubble;
+
+    [Test]
+    procedure BubbleAsync_True_Bubbles_Counts_And_Aggregates_Errors;
+
+    [Test]
+    procedure OasisCopyArgs_Cross_Thread_Read_Regression;
   end;
 
 implementation
@@ -389,6 +398,289 @@ begin
       LBusObj.SetThreadOwnerScope(nil);
       Assert.AreEqual<Integer>(3, TInterlocked.CompareExchange(LHits, 0, 0), 'SetThreadOwnerScope remove');
     end);
+end;
+
+procedure TOtlEventsTests.BubbleAsync_False_By_Default_Does_Not_Bubble;
+var
+  LParent: IAsyncEventBus;
+  LChildObj: TAsyncEventBus;
+  LChild: IAsyncEventBus;
+  LParentHits: Integer;
+  LChildHits: Integer;
+begin
+  LParentHits := 0;
+  LChildHits := 0;
+  LParent := TAsyncEventBus.Create(nil, nil);
+  LChildObj := TAsyncEventBus.Create(nil, LParent);
+  LChild := LChildObj;
+
+  Assert.IsFalse(LChildObj.BubbleAsync, 'BubbleAsync must default to False');
+  LParent.OnAsync('e',
+    procedure(const A: array of const)
+    begin
+      TInterlocked.Increment(LParentHits);
+    end);
+
+  { LArr = nil on child }
+  Assert.AreEqual(0, LChild.Parallel('e', []));
+  Assert.AreEqual(0, LChild.SerialAsync('e', []));
+  Assert.AreEqual<Integer>(0, TInterlocked.CompareExchange(LParentHits, 0, 0));
+
+  { LArr <> nil on child }
+  LChild.OnAsync('e',
+    procedure(const A: array of const)
+    begin
+      TInterlocked.Increment(LChildHits);
+    end);
+  Assert.AreEqual(1, LChild.Parallel('e', []));
+  Assert.AreEqual(1, LChild.SerialAsync('e', []));
+  Assert.AreEqual<Integer>(2, TInterlocked.CompareExchange(LChildHits, 0, 0));
+  Assert.AreEqual<Integer>(0, TInterlocked.CompareExchange(LParentHits, 0, 0));
+end;
+
+procedure TOtlEventsTests.BubbleAsync_True_Bubbles_Counts_And_Aggregates_Errors;
+var
+  LParent: IAsyncEventBus;
+  LChildObj: TAsyncEventBus;
+  LChild: IAsyncEventBus;
+  LSyncParent: IEventBus;
+  LSyncChildObj: TAsyncEventBus;
+  LSyncChild: IAsyncEventBus;
+  LParentHits: Integer;
+  LChildHits: Integer;
+  LRaised: Boolean;
+  LJoined: string;
+  LMsg: string;
+begin
+  LParentHits := 0;
+  LChildHits := 0;
+  LParent := TAsyncEventBus.Create(nil, nil);
+  LChildObj := TAsyncEventBus.Create(nil, LParent);
+  LChild := LChildObj;
+  LChildObj.BubbleAsync := True;
+
+  LParent.OnAsync('parentOnly',
+    procedure(const A: array of const)
+    begin
+      TInterlocked.Increment(LParentHits);
+    end);
+  LParent.OnAsync('parentOnly',
+    procedure(const A: array of const)
+    begin
+      TInterlocked.Increment(LParentHits);
+    end);
+
+  { LArr = nil on child must still bubble to parent }
+  Assert.AreEqual(2, LChild.Parallel('parentOnly', []));
+  Assert.AreEqual(2, LChild.SerialAsync('parentOnly', []));
+  Assert.AreEqual<Integer>(4, TInterlocked.CompareExchange(LParentHits, 0, 0));
+
+  { Count accumulation when both child and parent have listeners }
+  LParentHits := 0;
+  LChild.OnAsync('both',
+    procedure(const A: array of const)
+    begin
+      TInterlocked.Increment(LChildHits);
+    end);
+  LParent.OnAsync('both',
+    procedure(const A: array of const)
+    begin
+      TInterlocked.Increment(LParentHits);
+    end);
+  LParent.OnAsync('both',
+    procedure(const A: array of const)
+    begin
+      TInterlocked.Increment(LParentHits);
+    end);
+  Assert.AreEqual(3, LChild.Parallel('both', []));
+  Assert.AreEqual(3, LChild.SerialAsync('both', []));
+  Assert.AreEqual<Integer>(2, TInterlocked.CompareExchange(LChildHits, 0, 0));
+  Assert.AreEqual<Integer>(4, TInterlocked.CompareExchange(LParentHits, 0, 0));
+
+  { Error aggregation: parent-only error when child LArr = nil }
+  LParentHits := 0;
+  LParent.OnAsync('parentErr',
+    procedure(const A: array of const)
+    begin
+      raise Exception.Create('parent-only boom');
+    end);
+  LParent.OnAsync('parentErr',
+    procedure(const A: array of const)
+    begin
+      TInterlocked.Increment(LParentHits);
+    end);
+
+  LRaised := False;
+  try
+    LChild.Parallel('parentErr', []);
+  except
+    on E: EOasisEventError do
+    begin
+      LRaised := True;
+      Assert.AreEqual<Integer>(1, Length(E.Messages), 'parent-only Parallel error count');
+      Assert.IsTrue(E.Messages[0].Contains('parent-only boom'), E.Messages[0]);
+    end;
+  end;
+  Assert.IsTrue(LRaised, 'Parallel must bubble parent-only EOasisEventError');
+  Assert.AreEqual<Integer>(1, TInterlocked.CompareExchange(LParentHits, 0, 0));
+
+  LRaised := False;
+  try
+    LChild.SerialAsync('parentErr', []);
+  except
+    on E: EOasisEventError do
+    begin
+      LRaised := True;
+      Assert.AreEqual<Integer>(1, Length(E.Messages), 'parent-only SerialAsync error count');
+      Assert.IsTrue(E.Messages[0].Contains('parent-only boom'), E.Messages[0]);
+    end;
+  end;
+  Assert.IsTrue(LRaised, 'SerialAsync must bubble parent-only EOasisEventError');
+  Assert.AreEqual<Integer>(2, TInterlocked.CompareExchange(LParentHits, 0, 0));
+
+  { Error aggregation: both child and parent raise (flat Messages, no double wrap) }
+  LParentHits := 0;
+  LChild.OnAsync('err',
+    procedure(const A: array of const)
+    begin
+      raise Exception.Create('child boom');
+    end);
+  LParent.OnAsync('err',
+    procedure(const A: array of const)
+    begin
+      raise Exception.Create('parent boom');
+    end);
+  LParent.OnAsync('err',
+    procedure(const A: array of const)
+    begin
+      TInterlocked.Increment(LParentHits);
+    end);
+
+  LRaised := False;
+  LJoined := '';
+  try
+    LChild.Parallel('err', []);
+  except
+    on E: EOasisEventError do
+    begin
+      LRaised := True;
+      Assert.AreEqual<Integer>(2, Length(E.Messages), 'Parallel must flatten child + parent errors');
+      for LMsg in E.Messages do
+        LJoined := LJoined + LMsg + '|';
+    end;
+  end;
+  Assert.IsTrue(LRaised, 'Parallel must raise aggregated EOasisEventError');
+  Assert.IsTrue(LJoined.Contains('child boom'), LJoined);
+  Assert.IsTrue(LJoined.Contains('parent boom'), LJoined);
+  Assert.AreEqual<Integer>(1, TInterlocked.CompareExchange(LParentHits, 0, 0));
+
+  LRaised := False;
+  LJoined := '';
+  try
+    LChild.SerialAsync('err', []);
+  except
+    on E: EOasisEventError do
+    begin
+      LRaised := True;
+      Assert.AreEqual<Integer>(2, Length(E.Messages), 'SerialAsync must flatten child + parent errors');
+      for LMsg in E.Messages do
+        LJoined := LJoined + LMsg + '|';
+    end;
+  end;
+  Assert.IsTrue(LRaised, 'SerialAsync must raise aggregated EOasisEventError');
+  Assert.IsTrue(LJoined.Contains('child boom'), LJoined);
+  Assert.IsTrue(LJoined.Contains('parent boom'), LJoined);
+  Assert.AreEqual<Integer>(2, TInterlocked.CompareExchange(LParentHits, 0, 0));
+
+  { Plain sync parent (not IAsyncEventBus) with BubbleAsync=True must safely skip }
+  LSyncParent := TEventBus.Create(nil, nil);
+  LSyncChildObj := TAsyncEventBus.Create(nil, LSyncParent);
+  LSyncChild := LSyncChildObj;
+  LSyncChildObj.BubbleAsync := True;
+  Assert.AreEqual(0, LSyncChild.Parallel('none', []));
+  Assert.AreEqual(0, LSyncChild.SerialAsync('none', []));
+end;
+
+procedure TOtlEventsTests.OasisCopyArgs_Cross_Thread_Read_Regression;
+var
+  LBus: IAsyncEventBus;
+  LLock: TCriticalSection;
+  LObj: TObject;
+  LIntf: IInterface;
+  LStr: string;
+  LInt64: Int64;
+  LExt: Extended;
+  LExpectedStr: string;
+  LExpectedInt64: Int64;
+  LExpectedExt: Extended;
+  LExpectedObj: TObject;
+  LExpectedIntfPtr: Pointer;
+  LHits: Integer;
+  LMismatch: string;
+  I: Integer;
+  LHandler: TAsyncEventHandler;
+begin
+  LHits := 0;
+  LMismatch := '';
+  LStr := 'oasis-' + IntToStr(77);
+  LInt64 := 9000000000123;
+  LExt := 3.5;
+  LExpectedStr := 'oasis-77';
+  LExpectedInt64 := 9000000000123;
+  LExpectedExt := 3.5;
+  LIntf := TInterfacedObject.Create;
+  LExpectedIntfPtr := Pointer(LIntf);
+  LLock := TCriticalSection.Create;
+  LObj := TObject.Create;
+  try
+    LExpectedObj := LObj;
+    LBus := TAsyncEventBus.Create(nil, nil);
+    LHandler :=
+      procedure(const A: array of const)
+      var
+        LErr: string;
+      begin
+        LErr := '';
+        if Length(A) <> 7 then
+          LErr := 'len=' + IntToStr(Length(A))
+        else if (A[0].VType <> vtInteger) or (A[0].VInteger <> 42) then
+          LErr := 'arg0'
+        else if (A[1].VType <> vtUnicodeString) or (string(A[1].VUnicodeString) <> LExpectedStr) then
+          LErr := 'arg1'
+        else if (A[2].VType <> vtBoolean) or (not A[2].VBoolean) then
+          LErr := 'arg2'
+        else if (A[3].VType <> vtInt64) or (A[3].VInt64^ <> LExpectedInt64) then
+          LErr := 'arg3'
+        else if (A[4].VType <> vtExtended) or (Abs(A[4].VExtended^ - LExpectedExt) > 1e-9) then
+          LErr := 'arg4'
+        else if (A[5].VType <> vtObject) or (A[5].VObject <> LExpectedObj) then
+          LErr := 'arg5'
+        else if (A[6].VType <> vtInterface) or (A[6].VInterface <> LExpectedIntfPtr) then
+          LErr := 'arg6';
+        LLock.Enter;
+        try
+          Inc(LHits);
+          if (LErr <> '') and (LMismatch = '') then
+            LMismatch := LErr;
+        finally
+          LLock.Leave;
+        end;
+      end;
+
+    for I := 1 to 3 do
+      LBus.OnAsync('args', LHandler);
+
+    Assert.AreEqual(3, LBus.Parallel('args', [42, LStr, True, LInt64, LExt, LObj, LIntf]));
+    Assert.AreEqual(3, LHits);
+    Assert.AreEqual('', LMismatch, 'Parallel cross-thread OasisCopyArgs mismatch: ' + LMismatch);
+
+    Assert.AreEqual(3, LBus.SerialAsync('args', [42, LStr, True, LInt64, LExt, LObj, LIntf]));
+    Assert.AreEqual(6, LHits);
+    Assert.AreEqual('', LMismatch, 'SerialAsync cross-thread OasisCopyArgs mismatch: ' + LMismatch);
+  finally
+    LObj.Free;
+    LLock.Free;
+  end;
 end;
 
 initialization

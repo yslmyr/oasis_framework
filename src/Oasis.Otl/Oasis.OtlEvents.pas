@@ -31,7 +31,7 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, System.Generics.Collections,
+  System.SysUtils, System.Generics.Collections,
   OtlParallel,
   Oasis.Types, Oasis.Errors, Oasis.Effects, Oasis.Events, Oasis.Spin,
   Oasis.Context;
@@ -64,6 +64,8 @@ type
     FAsyncThreadOwners: TDictionary<TThreadID, IEffectScope>;
     FAsyncListeners: TDictionary<TEventKey, TAsyncListenerArray>;
     FAsyncNextToken: Integer;
+    FAsyncParent: IAsyncEventBus;
+    FBubbleAsync: Boolean;
     function AppendAsync(const AEvent: TEventKey;
       const AListener: TAsyncListener; out AOwner: IEffectScope): Integer;
     function SnapshotAsync(const AEvent: TEventKey): TAsyncListenerArray;
@@ -78,11 +80,25 @@ type
     function Parallel(const AEvent: TEventKey; const AArgs: array of const): Integer;
     function SerialAsync(const AEvent: TEventKey; const AArgs: array of const): Integer;
     procedure RemoveAsyncListener(const AEvent: TEventKey; AToken: Integer);
+    property BubbleAsync: Boolean read FBubbleAsync write FBubbleAsync;
   end;
 
-{ Copy an open-array 'array of const' into a capture-friendly dynamic array (open
-  arrays cannot be captured by anonymous methods). References point into the
-  caller's data, which must outlive the copy. }
+{ Shallow-copy an open-array 'array of const' into a capture-friendly dynamic
+  array (open arrays cannot be captured by anonymous methods).
+
+  SHALLOW-COPY CONTRACT:
+  - Each TVarRec is copied verbatim; no referenced value or managed payload
+    (vtString, vtPChar, vtPWideChar, vtAnsiString, vtUnicodeString,
+    vtWideString, vtExtended, vtInt64, vtCurrency, vtObject, vtInterface,
+    vtVariant, vtClass, etc.) is cloned, retained (no AddRef/CopyRecord), or
+    owned by the returned array.
+  - The caller MUST keep all referenced data, buffers, objects, and interfaces
+    alive until every consumer finishes reading the returned array. For
+    concurrent readers (e.g. Parallel), referenced data must also remain
+    unmutated / thread-safe for the full dispatch duration.
+  - Do NOT return or store the copied array past the caller's lifetime; for
+    Parallel/SerialAsync this contract holds because both block until all
+    worker futures have completed before returning. }
 function OasisCopyArgs(const A: array of const): TArray<TVarRec>;
 
 { Install TAsyncEventBus as the default event bus for all subsequently created
@@ -91,6 +107,9 @@ function OasisCopyArgs(const A: array of const): TArray<TVarRec>;
 procedure OasisRegisterAsyncEventBus;
 
 implementation
+
+var
+  GAsyncEventBusFactory: TEventBusFactory;
 
 function OasisCopyArgs(const A: array of const): TArray<TVarRec>;
 var
@@ -110,6 +129,8 @@ begin
   FAsyncThreadOwners := TDictionary<TThreadID, IEffectScope>.Create;
   FAsyncListeners := TDictionary<TEventKey, TAsyncListenerArray>.Create;
   FAsyncNextToken := 1;
+  Supports(AParent, IAsyncEventBus, FAsyncParent);
+  FBubbleAsync := False;
 end;
 
 destructor TAsyncEventBus.Destroy;
@@ -140,7 +161,7 @@ var
   LOldOwner: IEffectScope;
 begin
   inherited SetThreadOwnerScope(AScope);
-  LThreadID := TThread.CurrentThread.ThreadID;
+  LThreadID := OasisCurrentThreadID;
   FAsyncLock.Enter;
   try
     FAsyncThreadOwners.TryGetValue(LThreadID, LOldOwner);
@@ -158,9 +179,7 @@ function TAsyncEventBus.AppendAsync(const AEvent: TEventKey;
   const AListener: TAsyncListener; out AOwner: IEffectScope): Integer;
 var
   LArr: TAsyncListenerArray;
-  LThreadID: TThreadID;
 begin
-  LThreadID := TThread.CurrentThread.ThreadID;
   FAsyncLock.Enter;
   try
     if not FAsyncListeners.TryGetValue(AEvent, LArr) then
@@ -171,7 +190,9 @@ begin
     LArr[High(LArr)] := AListener;
     LArr[High(LArr)].Token := Result;
     FAsyncListeners.AddOrSetValue(AEvent, LArr);
-    if (FAsyncThreadOwners.Count = 0) or not FAsyncThreadOwners.TryGetValue(LThreadID, AOwner) then
+    if FAsyncThreadOwners.Count = 0 then
+      AOwner := FAsyncOwner
+    else if not FAsyncThreadOwners.TryGetValue(OasisCurrentThreadID, AOwner) then
       AOwner := FAsyncOwner;
   finally
     FAsyncLock.Leave;
@@ -278,36 +299,47 @@ var
   LMsg: string;
 begin
   Result := 0;
-  LArr := SnapshotAsync(AEvent);
-  if LArr = nil then
-    Exit;
-  LArgs := OasisCopyArgs(AArgs);
   LErrors := Default(TOasisErrorBag);
-  LFutures := TList<IOmniFuture<string>>.Create;
-  try
-    for LListener in LArr do
-      LFutures.Add(MakeFuture(LListener.Handler, LArgs));
-    for LFut in LFutures do
-    begin
-      LMsg := LFut.Value;   // blocks until this future is done (join)
-      if LMsg <> '' then
-        LErrors.Add(LMsg);
+  LArr := SnapshotAsync(AEvent);
+  if LArr <> nil then
+  begin
+    LArgs := OasisCopyArgs(AArgs);
+    LFutures := TList<IOmniFuture<string>>.Create;
+    try
+      for LListener in LArr do
+        LFutures.Add(MakeFuture(LListener.Handler, LArgs));
+      for LFut in LFutures do
+      begin
+        LMsg := LFut.Value;   // blocks until this future is done (join)
+        if LMsg <> '' then
+          LErrors.Add(LMsg);
+      end;
+      Result := LFutures.Count;
+    finally
+      { FIX-09: In this OTL revision TOmniFuture<T>.Destroy -> IOmniTaskControl.Terminate
+        (maxWait_ms = INFINITE, OtlTaskControl.pas:553, 3746-3763) does wait for the
+        worker, but explicitly joining unfinished futures via .Value avoids relying on
+        an undocumented destructor side-effect while consuming future exceptions before
+        LFutures.Free. }
+      for LFut in LFutures do
+        if (LFut <> nil) and (not LFut.IsDone) then
+          try
+            LFut.Value;
+          except
+            on Exception do ;
+          end;
+      LFutures.Free;
     end;
-    Result := LFutures.Count;
-  finally
-    { FIX-09: In this OTL revision TOmniFuture<T>.Destroy -> IOmniTaskControl.Terminate
-      (maxWait_ms = INFINITE, OtlTaskControl.pas:553, 3746-3763) does wait for the
-      worker, but explicitly joining unfinished futures via .Value avoids relying on
-      an undocumented destructor side-effect while consuming future exceptions before
-      LFutures.Free. }
-    for LFut in LFutures do
-      if (LFut <> nil) and (not LFut.IsDone) then
-        try
-          LFut.Value;
-        except
-          on Exception do ;
-        end;
-    LFutures.Free;
+  end;
+  if FBubbleAsync and (FAsyncParent <> nil) then
+  try
+    Inc(Result, FAsyncParent.Parallel(AEvent, AArgs));
+  except
+    on E: EOasisEventError do
+      for LMsg in E.Messages do
+        LErrors.Add(LMsg);
+    on E: Exception do
+      LErrors.Add(E);
   end;
   if LErrors.HasErrors then
     raise EOasisEventError.Create(LErrors.ToArray);
@@ -324,18 +356,29 @@ var
   LMsg: string;
 begin
   Result := 0;
-  LArr := SnapshotAsync(AEvent);
-  if LArr = nil then
-    Exit;
-  LArgs := OasisCopyArgs(AArgs);
   LErrors := Default(TOasisErrorBag);
-  for LListener in LArr do
+  LArr := SnapshotAsync(AEvent);
+  if LArr <> nil then
   begin
-    LFut := MakeFuture(LListener.Handler, LArgs);
-    LMsg := LFut.Value;   // await before launching the next (sequential)
-    if LMsg <> '' then
-      LErrors.Add(LMsg);
-    Inc(Result);
+    LArgs := OasisCopyArgs(AArgs);
+    for LListener in LArr do
+    begin
+      LFut := MakeFuture(LListener.Handler, LArgs);
+      LMsg := LFut.Value;   // await before launching the next (sequential)
+      if LMsg <> '' then
+        LErrors.Add(LMsg);
+      Inc(Result);
+    end;
+  end;
+  if FBubbleAsync and (FAsyncParent <> nil) then
+  try
+    Inc(Result, FAsyncParent.SerialAsync(AEvent, AArgs));
+  except
+    on E: EOasisEventError do
+      for LMsg in E.Messages do
+        LErrors.Add(LMsg);
+    on E: Exception do
+      LErrors.Add(E);
   end;
   if LErrors.HasErrors then
     raise EOasisEventError.Create(LErrors.ToArray);
@@ -343,11 +386,29 @@ end;
 
 procedure OasisRegisterAsyncEventBus;
 begin
-  TContext.SetEventBusFactory(
+  GAsyncEventBusFactory :=
     function(AOwner: IEffectScope; AParent: IEventBus): IEventBus
     begin
       Result := TAsyncEventBus.Create(AOwner, AParent);
-    end);
+    end;
+  TContext.SetEventBusFactory(GAsyncEventBusFactory);
 end;
+
+procedure OasisUnregisterAsyncEventBus;
+var
+  LCurrent: TEventBusFactory;
+begin
+  if not Assigned(GAsyncEventBusFactory) then
+    Exit;
+  LCurrent := TContext.EventBusFactory();
+  if PPointer(@LCurrent)^ = PPointer(@GAsyncEventBusFactory)^ then
+    TContext.SetEventBusFactory(nil);
+  GAsyncEventBusFactory := nil;
+end;
+
+initialization
+
+finalization
+  OasisUnregisterAsyncEventBus;
 
 end.

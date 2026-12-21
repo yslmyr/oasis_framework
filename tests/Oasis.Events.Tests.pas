@@ -51,6 +51,9 @@ type
 
     [Test]
     procedure Reentrant_OwnerScope_Destroy_Does_Not_Deadlock;
+
+    [Test]
+    procedure RemoveListener_Missing_And_Existing_Tokens_And_EmitValue;
   end;
 
 implementation
@@ -590,6 +593,86 @@ begin
       LBusObj.SetThreadOwnerScope(nil);
       Assert.AreEqual<Integer>(3, TInterlocked.CompareExchange(LHits, 0, 0), 'SetThreadOwnerScope remove');
     end);
+end;
+
+procedure TEventsTests.RemoveListener_Missing_And_Existing_Tokens_And_EmitValue;
+var
+  LBus: IEventBus;
+  D1, D2, D3: TDisposer;
+  LTrace: TList<string>;
+  LValSum: Integer;
+begin
+  LTrace := TList<string>.Create;
+  try
+    LBus := TEventBus.Create(nil, nil);
+    { Missing event key }
+    LBus.RemoveListener('missing', 1);
+    LBus.RemoveListener('missing', 999);
+
+    { Missing token with 1 listener }
+    D1 := LBus.On('ev',
+      procedure(const A: array of const)
+      begin
+        LTrace.Add('1');
+      end);
+    LBus.RemoveListener('ev', 9999);
+    LBus.Emit('ev', []);
+    Assert.AreEqual<Integer>(1, Integer(LTrace.Count));
+    Assert.AreEqual('1', LTrace[0]);
+
+    { Missing token and Length-1 copy with 3 listeners }
+    D2 := LBus.On('ev',
+      procedure(const A: array of const)
+      begin
+        LTrace.Add('2');
+      end);
+    D3 := LBus.On('ev',
+      procedure(const A: array of const)
+      begin
+        LTrace.Add('3');
+      end);
+    LBus.RemoveListener('ev', 9999);
+    LTrace.Clear;
+    D2();
+    LBus.Emit('ev', []);
+    Assert.AreEqual<Integer>(2, Integer(LTrace.Count));
+    Assert.AreEqual('1', LTrace[0]);
+    Assert.AreEqual('3', LTrace[1]);
+
+    { Idempotent second remove + final Length=1 removal }
+    D2();
+    D1();
+    LTrace.Clear;
+    LBus.Emit('ev', []);
+    Assert.AreEqual<Integer>(1, Integer(LTrace.Count));
+    Assert.AreEqual('3', LTrace[0]);
+
+    D3();
+    LTrace.Clear;
+    LBus.Emit('ev', []);
+    Assert.AreEqual<Integer>(0, Integer(LTrace.Count));
+    { Removing again after event entry is gone }
+    D3();
+
+    { EmitValue index-loop path }
+    LValSum := 0;
+    D1 := LBus.OnValue('val',
+      procedure(const AValue: TValue)
+      begin
+        Inc(LValSum, AValue.AsInteger);
+      end);
+    D2 := LBus.OnValue('val',
+      procedure(const AValue: TValue)
+      begin
+        Inc(LValSum, AValue.AsInteger * 10);
+      end);
+    LBus.EmitValue('val', TValue.From<Integer>(3));
+    Assert.AreEqual<Integer>(33, LValSum);
+    D1();
+    D2();
+  finally
+    LTrace.Free;
+  end;
 end;
 
 initialization

@@ -26,8 +26,9 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, System.Generics.Collections,
-  Oasis.Types, Oasis.Errors, Oasis.Effects, Oasis.Services, Oasis.Events;
+  System.SysUtils, System.Generics.Collections,
+  Oasis.Types, Oasis.Errors, Oasis.Effects, Oasis.Services, Oasis.Events,
+  Oasis.Spin;
 
 type
   IContext = interface;   // forward: IPlugin.Apply references IContext
@@ -134,6 +135,7 @@ type
     function  CreateEventBus(AParent: IEventBus): IEventBus;
   public
     constructor Create(const AName: string; AParent: IContext = nil);
+    class function  EventBusFactory: TEventBusFactory; static;
     class procedure SetEventBusFactory(AFactory: TEventBusFactory); static;
     class function  PluginActivator: IPluginActivator; static;
     class procedure SetPluginActivator(const AActivator: IPluginActivator); static;
@@ -174,7 +176,7 @@ begin
   inherited Create;
   FName := AName;
   FParent := AParent;
-  FOwnerThreadID := TThread.CurrentThread.ThreadID;
+  FOwnerThreadID := OasisCurrentThreadID;
   FContextEffects := TEffectScope.Create;
   if AParent <> nil then
     FServices := TServiceRegistry.Create(AParent.Services)
@@ -214,6 +216,11 @@ begin
     Result := TEventBus.Create(FContextEffects, LParentBus);
 end;
 
+class function TContext.EventBusFactory: TEventBusFactory;
+begin
+  Result := GEventBusFactory;
+end;
+
 class procedure TContext.SetEventBusFactory(AFactory: TEventBusFactory);
 begin
   GEventBusFactory := AFactory;
@@ -237,7 +244,7 @@ end;
 
 procedure TContext.CheckOwnerThread;
 begin
-  if TThread.CurrentThread.ThreadID <> FOwnerThreadID then
+  if OasisCurrentThreadID <> FOwnerThreadID then
     raise EOasisError.Create('Context lifecycle operations must run on the owning thread');
 end;
 
@@ -268,7 +275,7 @@ end;
 
 function TContext.Effects: IEffectScope;
 begin
-  if (FActiveFiber <> nil) and (TThread.CurrentThread.ThreadID = FOwnerThreadID) then
+  if (FActiveFiber <> nil) and (OasisCurrentThreadID = FOwnerThreadID) then
     Result := FActiveFiber
   else
     Result := FContextEffects;
@@ -514,7 +521,7 @@ begin
   if ACheckThread and (FParent <> nil) and ((FParent as TObject) is TContext) then
   begin
     LParentCtx := TContext(FParent as TObject);
-    if LParentCtx.FOwnerThreadID = TThread.CurrentThread.ThreadID then
+    if LParentCtx.FOwnerThreadID = OasisCurrentThreadID then
       LParentCtx.DetachChild(Self);
   end;
   if Length(LMsgs) > 0 then

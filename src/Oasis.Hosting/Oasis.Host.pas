@@ -51,14 +51,23 @@ type
     FLoaded: TList<TLoadedBinding>;
     FStarted: Boolean;
     FShuttingDown: Boolean;
+    FActivateDepth: Integer;
+    FDeferredUnloads: TList<TLoadedBinding>;
+    FStarting: Boolean;
     procedure CheckOwnerThread;
     procedure ShutdownInternal(ACheckThread: Boolean);
+    procedure FlushDeferredUnloads;
     function  DetachPlugin(const APluginName: string;
       out ABindings: TArray<TLoadedBinding>): Boolean;
     function  IsPendingLocked(const AName: string): Boolean;
     procedure RecordFailure(const APluginName, AMessage: string; AInRoot: Boolean);
     function  DepsSatisfied(APlugin: IPlugin): Boolean;
     procedure DoActivate(APlugin: IPlugin);
+    function  MountPluginInternal(APlugin: IPlugin; out AEnteredRoot: Boolean;
+      const AKnownName: string = ''): Boolean;
+    procedure MountSourceInner(const ASource: string;
+      out ARollback: TLoadedBinding; out ANeedRollback: Boolean);
+    procedure RescanPendingInner;
     procedure RescanPending;
     procedure CascadeServiceRemoved(const AGUID: TGUID);
     procedure OnServiceAdded(const AGUID: TGUID);
@@ -248,6 +257,9 @@ end;
 
 { THost }
 
+const
+  CMaxUnloadPasses = 1024;
+
 constructor THost.Create;
 begin
   inherited Create;
@@ -260,6 +272,7 @@ begin
   FFailed := TList<TFailedEntry>.Create;
   FMounted := TList<IPlugin>.Create;
   FLoaded := TList<TLoadedBinding>.Create;
+  FDeferredUnloads := TList<TLoadedBinding>.Create;
   if GHostReconcileDispatcher <> nil then
     GHostReconcileDispatcher.RegisterHost(Self);
   FRoot.Services.SetOnServiceAdded(OnServiceAdded);
@@ -284,6 +297,7 @@ begin
   except
     on Exception do ;
   end;
+  FDeferredUnloads.Free;
   FLoaded.Free;
   FMounted.Free;
   FFailed.Free;
@@ -449,61 +463,106 @@ begin
     FMounted.Add(APlugin);
 end;
 
-procedure THost.RescanPending;
+procedure THost.RescanPendingInner;
 var
-  LSnap: TList<IPlugin>;
-  I: Integer;
+  LSnap: TArray<IPlugin>;
+  I, LIdx: Integer;
   LPlugin: IPlugin;
   LReady: Boolean;
+  LName: string;
 begin
-  { Snapshot under lock, then process OUTSIDE the lock: DoActivate may register
-    services, which re-enters RescanPending via OnServiceAdded. Also avoid
-    holding FPendingLock across DoActivate. }
-  LSnap := TList<IPlugin>.Create;
+  { Snapshot under lock WITHOUT clearing FPending (fixes B-1): each instance
+    is removed right before DoActivate so a re-entrant RescanPending triggered
+    by Apply registering a service cannot activate the same plugin twice. }
+  LSnap := nil;
+  FPendingLock.Enter;
   try
-    FPendingLock.Enter;
-    try
-      for I := 0 to FPending.Count - 1 do
-        LSnap.Add(FPending[I]);
-      FPending.Clear;
-    finally
-      FPendingLock.Leave;
-    end;
+    if FShuttingDown or (FPending.Count = 0) then
+      Exit;
+    LSnap := FPending.ToArray;
+  finally
+    FPendingLock.Leave;
+  end;
 
-    for I := 0 to LSnap.Count - 1 do
+  Inc(FActivateDepth);
+  try
+    for I := 0 to High(LSnap) do
     begin
+      if FShuttingDown then
+        Exit;
       LPlugin := LSnap[I];
+      FPendingLock.Enter;
+      try
+        LIdx := FPending.IndexOf(LPlugin);
+      finally
+        FPendingLock.Leave;
+      end;
+      if LIdx < 0 then
+        Continue;
       try
         LReady := DepsSatisfied(LPlugin);
       except
         on E: Exception do
         begin
-          RecordFailure(LPlugin.PluginName, E.Message, False);
+          FPendingLock.Enter;
+          try
+            FPending.Remove(LPlugin);
+          finally
+            FPendingLock.Leave;
+          end;
+          try
+            LName := LPlugin.PluginName;
+          except
+            LName := (LPlugin as TObject).ClassName;
+          end;
+          RecordFailure(LName, E.Message, False);
           Continue;
         end;
       end;
-      if LReady then
-      begin
-        try
-          DoActivate(LPlugin);
-        except
-          on E: Exception do
-            RecordFailure(LPlugin.PluginName, E.Message, False);
+      if not LReady then
+        Continue;
+      FPendingLock.Enter;
+      try
+        if FShuttingDown then
+          LIdx := -2
+        else
+        begin
+          LIdx := FPending.IndexOf(LPlugin);
+          if LIdx >= 0 then
+            FPending.Delete(LIdx);
         end;
-      end
-      else
-      begin
-        FPendingLock.Enter;
-        try
-          FPending.Add(LPlugin);
-        finally
-          FPendingLock.Leave;
+      finally
+        FPendingLock.Leave;
+      end;
+      if LIdx = -2 then
+        Exit;
+      if LIdx < 0 then
+        Continue;
+      try
+        DoActivate(LPlugin);
+      except
+        on E: Exception do
+        begin
+          try
+            LName := LPlugin.PluginName;
+          except
+            LName := (LPlugin as TObject).ClassName;
+          end;
+          RecordFailure(LName, E.Message, False);
         end;
       end;
     end;
   finally
-    LSnap.Free;
+    LPlugin := nil;
+    Dec(FActivateDepth);
   end;
+end;
+
+procedure THost.RescanPending;
+begin
+  RescanPendingInner;
+  if FActivateDepth = 0 then
+    FlushDeferredUnloads;
 end;
 
 procedure THost.OnServiceAdded(const AGUID: TGUID);
@@ -549,6 +608,8 @@ begin
       LSnap.Add(FMounted[I]);
     for I := 0 to LSnap.Count - 1 do
     begin
+      if FShuttingDown then
+        Exit;
       LPlugin := LSnap[I];
       LState := FRoot.PluginState(LPlugin.PluginName);
       if LState = fsDisposed then
@@ -571,6 +632,8 @@ begin
       for LGUID in LDeps do
         if IsEqualGUID(LGUID, AGUID) then
         begin
+          if FShuttingDown then
+            Exit;
           { Provider vanished: deactivate the dependent (fiber unload -> its own
             services unregister -> deeper cascade) and requeue it; it re-activates
             when the dependency is registered again. }
@@ -579,7 +642,8 @@ begin
             FMounted.Remove(LPlugin);
             FPendingLock.Enter;
             try
-              FPending.Add(LPlugin);
+              if not FShuttingDown then
+                FPending.Add(LPlugin);
             finally
               FPendingLock.Leave;
             end;
@@ -643,20 +707,41 @@ begin
   Result := True;
 end;
 
-procedure THost.Mount(APlugin: IPlugin);
+function THost.MountPluginInternal(APlugin: IPlugin; out AEnteredRoot: Boolean;
+  const AKnownName: string = ''): Boolean;
+var
+  LName: string;
+  LReady: Boolean;
 begin
-  CheckOwnerThread;
-  if FShuttingDown then
-    raise EOasisError.Create('Host has been shut down');
-  if APlugin = nil then
-    raise EOasisError.Create('Plugin cannot be nil');
-  if DepsSatisfied(APlugin) then
+  AEnteredRoot := False;
+  if AKnownName <> '' then
+    LName := AKnownName
+  else
+    try
+      LName := APlugin.PluginName;
+    except
+      LName := (APlugin as TObject).ClassName;
+    end;
+  try
+    LReady := DepsSatisfied(APlugin);
+  except
+    on E: Exception do
+    begin
+      RecordFailure(LName, E.Message, False);
+      Exit(False);
+    end;
+  end;
+  if LReady then
   begin
     try
+      AEnteredRoot := True;
       DoActivate(APlugin);
     except
       on E: Exception do
-        RecordFailure(APlugin.PluginName, E.Message, False);
+      begin
+        RecordFailure(LName, E.Message, False);
+        Exit(False);
+      end;
     end;
   end
   else
@@ -668,6 +753,19 @@ begin
       FPendingLock.Leave;
     end;
   end;
+  Result := True;
+end;
+
+procedure THost.Mount(APlugin: IPlugin);
+var
+  LEnteredRoot: Boolean;
+begin
+  CheckOwnerThread;
+  if FShuttingDown then
+    raise EOasisError.Create('Host has been shut down');
+  if APlugin = nil then
+    raise EOasisError.Create('Plugin cannot be nil');
+  MountPluginInternal(APlugin, LEnteredRoot);
 end;
 
 function THost.TryResolveAndReadPlugin(const ASource: string;
@@ -702,21 +800,25 @@ begin
   end;
 end;
 
-procedure THost.Mount(const ASource: string);
+procedure THost.MountSourceInner(const ASource: string;
+  out ARollback: TLoadedBinding; out ANeedRollback: Boolean);
 var
   LPlugin: IPlugin;
   LLoader: IPluginLoader;
   LFactory: TPluginFactory;
-  LBinding: TLoadedBinding;
-  LErrMsg: string;
+  LBinding, LB: TLoadedBinding;
+  LFailedEntry: TFailedEntry;
+  LPluginName, LErrMsg: string;
+  LEnteredRoot, LMountedOk, LCanRollback: Boolean;
+  I, LPasses: Integer;
 begin
-  CheckOwnerThread;
-  if FShuttingDown then
-    raise EOasisError.Create('Host has been shut down');
+  ARollback := Default(TLoadedBinding);
+  ANeedRollback := False;
   LBinding := Default(TLoadedBinding);
   if not TryResolveAndReadPlugin(ASource, LLoader, LFactory, LPlugin,
-    LBinding.PluginName, LErrMsg) then
+    LPluginName, LErrMsg) then
   begin
+    LPlugin := nil;
     if LLoader <> nil then
     try
       LLoader.Unload(LFactory);
@@ -725,16 +827,96 @@ begin
     end;
     raise EOasisLoaderError.Create(LErrMsg);
   end;
+  LBinding.PluginName := LPluginName;
   LBinding.Loader := LLoader;
   LBinding.Factory := LFactory;
   FLoaded.Add(LBinding);
-  Mount(LPlugin);
+  Inc(FActivateDepth);
+  try
+    LMountedOk := MountPluginInternal(LPlugin, LEnteredRoot, LPluginName);
+  finally
+    Dec(FActivateDepth);
+  end;
+  if not LMountedOk then
+  begin
+    LCanRollback := not LEnteredRoot;
+    if LEnteredRoot then
+    begin
+      { Use captured LPluginName (never re-invoke a possibly throwing
+        LPlugin.PluginName) and require fsDisposed before rolling back FLoaded
+        or unloading the loader binding (M-R2-1, BC-5(1)). }
+      LPasses := 0;
+      while (LPasses < CMaxUnloadPasses) and FRoot.Unload(LPluginName) do
+        Inc(LPasses);
+      FMounted.Remove(LPlugin);
+      LCanRollback := FRoot.PluginState(LPluginName) = fsDisposed;
+    end;
+    if LCanRollback then
+    begin
+      if LEnteredRoot then
+      begin
+        { Transfer failure-record ownership from the now-disposed root fiber to
+          the host so FailedPlugins retains the entry (M-R3-1). }
+        FPendingLock.Enter;
+        try
+          for I := FFailed.Count - 1 downto 0 do
+            if SameText(FFailed[I].Name, LPluginName) then
+            begin
+              LFailedEntry := FFailed[I];
+              LFailedEntry.InRoot := False;
+              FFailed[I] := LFailedEntry;
+            end;
+        finally
+          FPendingLock.Leave;
+        end;
+      end;
+      for I := FLoaded.Count - 1 downto 0 do
+      begin
+        LB := FLoaded[I];
+        if (LB.Loader = LLoader) and
+           (PPointer(@LB.Factory)^ = PPointer(@LFactory)^) then
+        begin
+          ARollback := LB;
+          FLoaded.Delete(I);
+          ANeedRollback := True;
+          Break;
+        end;
+      end;
+    end;
+  end;
+  LPlugin := nil;
+end;
+
+procedure THost.Mount(const ASource: string);
+var
+  LRollback: TLoadedBinding;
+  LNeedRollback: Boolean;
+begin
+  CheckOwnerThread;
+  if FShuttingDown then
+    raise EOasisError.Create('Host has been shut down');
+  MountSourceInner(ASource, LRollback, LNeedRollback);
+  try
+    if LNeedRollback then
+    begin
+      if FActivateDepth > 0 then
+        FDeferredUnloads.Add(LRollback)
+      else if LRollback.Loader <> nil then
+      try
+        LRollback.Loader.Unload(LRollback.Factory);
+      except
+        on Exception do ;
+      end;
+    end;
+  finally
+    LRollback := Default(TLoadedBinding);
+  end;
+  if FActivateDepth = 0 then
+    FlushDeferredUnloads;
 end;
 
 function THost.DetachPlugin(const APluginName: string;
   out ABindings: TArray<TLoadedBinding>): Boolean;
-const
-  CMaxUnloadPasses = 1024;
 var
   I, LCount, LPasses: Integer;
 begin
@@ -795,6 +977,35 @@ begin
     end;
 end;
 
+procedure THost.FlushDeferredUnloads;
+var
+  LToUnload: TArray<TLoadedBinding>;
+  LBinding: TLoadedBinding;
+  I: Integer;
+  LErrors: TOasisErrorBag;
+begin
+  if (FActivateDepth > 0) or (FDeferredUnloads = nil) or
+     (FDeferredUnloads.Count = 0) then
+    Exit;
+  LToUnload := FDeferredUnloads.ToArray;
+  FDeferredUnloads.Clear;
+  LErrors := Default(TOasisErrorBag);
+  for I := 0 to High(LToUnload) do
+  begin
+    LBinding := LToUnload[I];
+    LToUnload[I].Factory := nil;
+    if LBinding.Loader <> nil then
+    try
+      LBinding.Loader.Unload(LBinding.Factory);
+    except
+      on E: Exception do
+        LErrors.Add(E);
+    end;
+  end;
+  if LErrors.HasErrors then
+    raise EOasisLoaderError.Create(string.Join('; ', LErrors.ToArray));
+end;
+
 function THost.Unload(const APluginName: string): Boolean;
 var
   I: Integer;
@@ -807,6 +1018,15 @@ begin
     hidden IPlugin interface temporaries (from FPending[I]/FMounted[I])
     finalize before Loader.Unload unmaps any BPL. }
   Result := DetachPlugin(APluginName, LBindingsToUnload);
+  if FActivateDepth > 0 then
+  begin
+    for I := 0 to High(LBindingsToUnload) do
+    begin
+      FDeferredUnloads.Add(LBindingsToUnload[I]);
+      LBindingsToUnload[I].Factory := nil;
+    end;
+    Exit;
+  end;
   LErrors := Default(TOasisErrorBag);
   for I := 0 to High(LBindingsToUnload) do
   begin
@@ -863,23 +1083,40 @@ begin
   CheckOwnerThread;
   if FShuttingDown then
     raise EOasisError.Create('Host has been shut down');
-  if FStarted then
+  if FStarted or FStarting then
     Exit;
-  FRoot.Events.Emit(EV_HOST_STARTING, []);
-  Reconcile;
-  FPendingLock.Enter;
+  FStarting := True;
   try
-    FStarted := True;
-    LNeedReconcile := FDeferredRescan or (FDeferredRemoved.Count > 0);
-  finally
-    FPendingLock.Leave;
-  end;
-  if LNeedReconcile then
+    FRoot.Events.Emit(EV_HOST_STARTING, []);
+    if FShuttingDown then
+      Exit;
     Reconcile;
-  { Caller contract (NEW-4): FStarted := True is committed before
-    EV_HOST_STARTED is emitted; an exception raised by an EV_HOST_STARTED
-    listener propagates to the caller without rolling back the started state. }
-  FRoot.Events.Emit(EV_HOST_STARTED, []);
+    if FShuttingDown then
+      Exit;
+    LNeedReconcile := False;
+    FPendingLock.Enter;
+    try
+      if not FShuttingDown then
+      begin
+        FStarted := True;
+        LNeedReconcile := FDeferredRescan or (FDeferredRemoved.Count > 0);
+      end;
+    finally
+      FPendingLock.Leave;
+    end;
+    if FShuttingDown then
+      Exit;
+    if LNeedReconcile then
+      Reconcile;
+    if FShuttingDown then
+      Exit;
+    { Caller contract (NEW-4): FStarted := True is committed before
+      EV_HOST_STARTED is emitted; an exception raised by an EV_HOST_STARTED
+      listener propagates to the caller without rolling back the started state. }
+    FRoot.Events.Emit(EV_HOST_STARTED, []);
+  finally
+    FStarting := False;
+  end;
 end;
 
 procedure THost.Shutdown;
@@ -888,24 +1125,16 @@ begin
 end;
 
 procedure THost.ShutdownInternal(ACheckThread: Boolean);
+var
+  LWasStarted: Boolean;
 begin
-  if FShuttingDown then
-    Exit;
   if ACheckThread then
     CheckOwnerThread;
-  if FStarted then
-  begin
-    if ACheckThread then
-      FRoot.Events.Emit(EV_HOST_STOPPING, [])
-    else
-      try
-        FRoot.Events.Emit(EV_HOST_STOPPING, []);
-      except
-        on Exception do ;
-      end;
-  end;
   FPendingLock.Enter;
   try
+    if FShuttingDown then
+      Exit;
+    LWasStarted := FStarted;
     FStarted := False;
     FShuttingDown := True;
     FDeferredRescan := False;
@@ -913,36 +1142,52 @@ begin
   finally
     FPendingLock.Leave;
   end;
-  if GHostReconcileDispatcher <> nil then
-    GHostReconcileDispatcher.UnregisterHost(Self);
-  { Detach host callbacks BEFORE disposing FRoot so external holders of FRoot
-    cannot fire dangling callbacks after THost is destroyed. }
-  if FRoot <> nil then
-  begin
-    FRoot.Services.SetOnServiceAdded(nil);
-    FRoot.Services.SetOnServiceRemoved(nil);
-    if ACheckThread then
-      FRoot.SetOnPluginFailed(nil);
-  end;
-  { EV_HOST_STOPPED is not emitted: the root context (and its bus) is torn down
-    by Dispose. Subscribers use STOPPING. }
-  if FRoot <> nil then
   try
-    if (not ACheckThread) and ((FRoot as TObject) is TContext) then
-      TContext(FRoot as TObject).DisposeUnchecked
-    else if FRoot.IsActive then
-      FRoot.Dispose;
-  except
-    on EOasisDisposeError do ;
-  end;
-  FPendingLock.Enter;
-  try
-    FPending.Clear;
+    if LWasStarted then
+    begin
+      if ACheckThread then
+        FRoot.Events.Emit(EV_HOST_STOPPING, [])
+      else
+        try
+          FRoot.Events.Emit(EV_HOST_STOPPING, []);
+        except
+          on Exception do ;
+        end;
+    end;
   finally
-    FPendingLock.Leave;
+    if GHostReconcileDispatcher <> nil then
+      GHostReconcileDispatcher.UnregisterHost(Self);
+    { Detach host callbacks BEFORE disposing FRoot so external holders of FRoot
+      cannot fire dangling callbacks after THost is destroyed. }
+    if FRoot <> nil then
+    begin
+      FRoot.Services.SetOnServiceAdded(nil);
+      FRoot.Services.SetOnServiceRemoved(nil);
+      if ACheckThread then
+        FRoot.SetOnPluginFailed(nil);
+    end;
+    { EV_HOST_STOPPED is not emitted: the root context (and its bus) is torn down
+      by Dispose. Subscribers use STOPPING. }
+    if FRoot <> nil then
+    try
+      if (not ACheckThread) and ((FRoot as TObject) is TContext) then
+        TContext(FRoot as TObject).DisposeUnchecked
+      else if FRoot.IsActive then
+        FRoot.Dispose;
+    except
+      on EOasisDisposeError do ;
+    end;
+    FPendingLock.Enter;
+    try
+      FPending.Clear;
+    finally
+      FPendingLock.Leave;
+    end;
+    FMounted.Clear;
+    FLoaded.Clear;
+    if FActivateDepth = 0 then
+      FlushDeferredUnloads;
   end;
-  FMounted.Clear;
-  FLoaded.Clear;
 end;
 
 function THost.PendingPlugins: TArray<string>;

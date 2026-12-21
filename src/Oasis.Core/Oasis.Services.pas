@@ -19,7 +19,7 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, System.Generics.Collections,
+  System.SysUtils, System.Generics.Collections,
   Oasis.Types, Oasis.Errors, Oasis.Effects, Oasis.Spin;
 
 type
@@ -65,6 +65,25 @@ type
   end;
 
   TServiceRegistry = class(TInterfacedObject, IServiceRegistry)
+  strict private type
+    { Weak liveness marker captured by scope cleanup closures so an external
+      IEffectScope that outlives TServiceRegistry cannot dereference a freed
+      Self. Same-thread destruction contract: TServiceRegistry.Destroy must run
+      on the same thread that disposes owning scopes (Invalidate does not lock
+      against concurrent cleanup execution). }
+    IRegistryLiveness = interface
+      procedure Invalidate;
+      procedure RemoveEntryIfToken(const AGUID: TGUID; AToken: UInt64);
+    end;
+    TRegistryLiveness = class(TInterfacedObject, IRegistryLiveness)
+    strict private
+      FReg: TServiceRegistry;
+      FAlive: Boolean;
+    public
+      constructor Create(AReg: TServiceRegistry);
+      procedure Invalidate;
+      procedure RemoveEntryIfToken(const AGUID: TGUID; AToken: UInt64);
+    end;
   strict private
     FLock: TOasisRWSpinLock;
     FMap: TDictionary<TGUID, TServiceEntry>;
@@ -74,6 +93,7 @@ type
     FOwner: IEffectScope;
     FThreadOwners: TDictionary<TThreadID, IEffectScope>;
     FNextToken: UInt64;
+    FLiveness: IRegistryLiveness;
     procedure RegisterEntry(AKind: TServiceKind; const AGUID: TGUID;
       const AInstance: IInterface; AFactory: TFunc<IInterface>);
     procedure RemoveEntryIfToken(const AGUID: TGUID; AToken: UInt64);
@@ -158,6 +178,28 @@ begin
   Result.Factory := AFactory;
 end;
 
+{ TServiceRegistry.TRegistryLiveness }
+
+constructor TServiceRegistry.TRegistryLiveness.Create(AReg: TServiceRegistry);
+begin
+  inherited Create;
+  FReg := AReg;
+  FAlive := True;
+end;
+
+procedure TServiceRegistry.TRegistryLiveness.Invalidate;
+begin
+  FAlive := False;
+  FReg := nil;
+end;
+
+procedure TServiceRegistry.TRegistryLiveness.RemoveEntryIfToken(
+  const AGUID: TGUID; AToken: UInt64);
+begin
+  if FAlive and (FReg <> nil) then
+    FReg.RemoveEntryIfToken(AGUID, AToken);
+end;
+
 { TServiceRegistry }
 
 constructor TServiceRegistry.Create(AParent: IServiceRegistry);
@@ -167,12 +209,18 @@ begin
   FThreadOwners := TDictionary<TThreadID, IEffectScope>.Create;
   FParent := AParent;
   FNextToken := 0;
+  FLiveness := TRegistryLiveness.Create(Self);
 end;
 
 destructor TServiceRegistry.Destroy;
 begin
+  { Invalidate first so any external scope cleanup running after teardown
+    becomes a safe no-op (same-thread destruction contract). }
+  if FLiveness <> nil then
+    FLiveness.Invalidate;
   { Just drop the map. Do NOT fire removal hooks here: teardown re-entrancy is
     handled by the owner scopes (fiber disposals already ran their cleanups). }
+  FLiveness := nil;
   FThreadOwners.Free;
   FMap.Free;
   inherited Destroy;
@@ -184,16 +232,16 @@ procedure TServiceRegistry.RegisterEntry(AKind: TServiceKind;
 var
   LAdded: TServiceAddedEvent;
   LOwner: IEffectScope;
-  LReg: TServiceRegistry;
+  LLiveness: IRegistryLiveness;
   LEntry, LOldEntry: TServiceEntry;
   LGuid: TGUID;
   LToken: UInt64;
-  LThreadID: TThreadID;
 begin
-  LThreadID := TThread.CurrentThread.ThreadID;
   FLock.EnterWrite;
   try
-    if (FThreadOwners.Count = 0) or not FThreadOwners.TryGetValue(LThreadID, LOwner) then
+    if FThreadOwners.Count = 0 then
+      LOwner := FOwner
+    else if not FThreadOwners.TryGetValue(OasisCurrentThreadID, LOwner) then
       LOwner := FOwner;
     if (LOwner <> nil) and (not LOwner.IsActive) then
       Exit;
@@ -208,15 +256,18 @@ begin
   LOldEntry := Default(TServiceEntry);
   if LOwner <> nil then
   begin
-    { Capture ONLY Self/GUID/token (never IServiceRegistry - refcount cycle,
-      and never LEntry so FMap remains the sole owner of Instance/Factory). }
-    LReg := Self;
+    { Capture ONLY the weak liveness marker/GUID/token (never IServiceRegistry -
+      refcount cycle, never raw Self - UAF if an external scope outlives this
+      registry, and never LEntry so FMap remains the sole owner of
+      Instance/Factory). Same-thread destruction contract applies: Destroy must
+      run on the same thread that disposes LOwner. }
+    LLiveness := FLiveness;
     LGuid := AGUID;
     LToken := LEntry.Token;
     LOwner.AddCleanup(
       procedure
       begin
-        LReg.RemoveEntryIfToken(LGuid, LToken);
+        LLiveness.RemoveEntryIfToken(LGuid, LToken);
       end);
   end;
   if Assigned(LAdded) then
@@ -434,7 +485,7 @@ var
   LThreadID: TThreadID;
   LOldOwner: IEffectScope;
 begin
-  LThreadID := TThread.CurrentThread.ThreadID;
+  LThreadID := OasisCurrentThreadID;
   FLock.EnterWrite;
   try
     FThreadOwners.TryGetValue(LThreadID, LOldOwner);

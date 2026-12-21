@@ -19,7 +19,7 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, System.Rtti, System.Generics.Collections,
+  System.SysUtils, System.Rtti, System.Generics.Collections,
   Oasis.Types, Oasis.Errors, Oasis.Effects, Oasis.Spin;
 
 type
@@ -143,7 +143,7 @@ end;
 constructor TEventBus.TWfState.Create;
 begin
   inherited Create;
-  FOwnerThreadID := TThread.CurrentThread.ThreadID;
+  FOwnerThreadID := OasisCurrentThreadID;
   FFinished := 0;
 end;
 
@@ -173,7 +173,7 @@ end;
 function TEventBus.TWfState.CanContinue: Boolean;
 begin
   Result := (TInterlocked.CompareExchange(FFinished, 0, 0) = 0) and
-    (TThread.CurrentThread.ThreadID = FOwnerThreadID);
+    (OasisCurrentThreadID = FOwnerThreadID);
 end;
 
 { TEventBus }
@@ -199,11 +199,9 @@ function TEventBus.AppendListener(const AEvent: TEventKey;
   const AListener: TListener; out AOwner: IEffectScope): Integer;
 var
   LArr: TListenerArray;
-  LThreadID: TThreadID;
 begin
   { mutation path: rebuild the key's immutable array (copy-on-write) and read
     FOwner under the same spin lock so it never races with SetOwnerScope. }
-  LThreadID := TThread.CurrentThread.ThreadID;
   FLock.Enter;
   try
     if not FListeners.TryGetValue(AEvent, LArr) then
@@ -214,7 +212,9 @@ begin
     LArr[High(LArr)] := AListener;
     LArr[High(LArr)].Token := Result;
     FListeners.AddOrSetValue(AEvent, LArr);
-    if (FThreadOwners.Count = 0) or not FThreadOwners.TryGetValue(LThreadID, AOwner) then
+    if FThreadOwners.Count = 0 then
+      AOwner := FOwner
+    else if not FThreadOwners.TryGetValue(OasisCurrentThreadID, AOwner) then
       AOwner := FOwner;
   finally
     FLock.Leave;
@@ -349,16 +349,16 @@ end;
 procedure TEventBus.EmitValue(const AEvent: TEventKey; const AValue: TValue);
 var
   LArr: TListenerArray;
-  LListener: TListener;
+  I: Integer;
   LErrors: TOasisErrorBag;
   LMsg: string;
 begin
   LArr := SnapshotListeners(AEvent);
   LErrors := Default(TOasisErrorBag);
-  for LListener in LArr do
-    if LListener.Kind = lkValue then
+  for I := 0 to High(LArr) do
+    if LArr[I].Kind = lkValue then
     try
-      LListener.Value(AValue);
+      LArr[I].Value(AValue);
     except
       on E: Exception do
         LErrors.Add(E);
@@ -380,25 +380,33 @@ end;
 procedure TEventBus.RemoveListener(const AEvent: TEventKey; AToken: Integer);
 var
   LArr, LNew: TListenerArray;
-  I, J: Integer;
+  I, J, LFound: Integer;
 begin
   FLock.Enter;
   try
     if not FListeners.TryGetValue(AEvent, LArr) then
       Exit;
-    SetLength(LNew, Length(LArr));
-    J := 0;
+    LFound := -1;
     for I := 0 to High(LArr) do
-      if LArr[I].Token <> AToken then
+      if LArr[I].Token = AToken then
       begin
-        LNew[J] := LArr[I];
-        Inc(J);
+        LFound := I;
+        Break;
       end;
-    if J = 0 then
+    if LFound < 0 then
+      Exit;
+    if Length(LArr) = 1 then
       FListeners.Remove(AEvent)
     else
     begin
-      SetLength(LNew, J);
+      SetLength(LNew, Length(LArr) - 1);
+      J := 0;
+      for I := 0 to High(LArr) do
+        if I <> LFound then
+        begin
+          LNew[J] := LArr[I];
+          Inc(J);
+        end;
       FListeners.AddOrSetValue(AEvent, LNew);
     end;
   finally
@@ -425,7 +433,7 @@ var
   LThreadID: TThreadID;
   LOldOwner: IEffectScope;
 begin
-  LThreadID := TThread.CurrentThread.ThreadID;
+  LThreadID := OasisCurrentThreadID;
   FLock.Enter;
   try
     FThreadOwners.TryGetValue(LThreadID, LOldOwner);
@@ -442,7 +450,7 @@ end;
 procedure TEventBus.Emit(const AEvent: TEventKey; const AArgs: array of const);
 var
   LArr: TListenerArray;
-  LListener: TListener;
+  I: Integer;
   LErrors: TOasisErrorBag;
   LMsg: string;
 begin
@@ -450,10 +458,10 @@ begin
     iterate lock-free }
   LArr := SnapshotListeners(AEvent);
   LErrors := Default(TOasisErrorBag);
-  for LListener in LArr do
-    if LListener.Kind = lkEmit then
+  for I := 0 to High(LArr) do
+    if LArr[I].Kind = lkEmit then
     try
-      LListener.Emit(AArgs);
+      LArr[I].Emit(AArgs);
     except
       on E: Exception do
         LErrors.Add(E);
@@ -512,15 +520,13 @@ var
   I, LNextIdx: Integer;
   LCalledNext: Integer;
   LNext: TWaterfallNext;
-  LListener: TListener;
 begin
   { class-method recursion: anonymous Next callbacks may capture Self and
     local vars, but never a nested procedure (E2555) }
   I := AFrom;
   while (I <= High(AArr)) and not AState.ReachedEnd do
   begin
-    LListener := AArr[I];
-    if LListener.Kind = lkWaterfall then
+    if AArr[I].Kind = lkWaterfall then
     begin
       LNextIdx := I + 1;
       LCalledNext := 0;
@@ -531,7 +537,7 @@ begin
                    Exit;
                  WaterfallRun(AEvent, AArr, CopyVarRecs(ANextArgs), LNextIdx, AState);
                end;
-      LListener.Waterfall(AArgs, LNext);
+      AArr[I].Waterfall(AArgs, LNext);
       { Whether the handler delegated (Next recursed into the rest of the
         chain in a nested frame) or vetoed, THIS frame must not resume its
         loop - resuming would re-run every remaining listener once per

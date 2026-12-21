@@ -41,6 +41,14 @@ type
     procedure LeaveWrite;
   end;
 
+{$IFDEF MSWINDOWS}
+function OasisWinGetCurrentThreadId: Cardinal; stdcall;
+  external 'kernel32.dll' name 'GetCurrentThreadId';
+function OasisCurrentThreadID: TThreadID; inline;
+{$ELSE}
+function OasisCurrentThreadID: TThreadID;
+{$ENDIF}
+
 implementation
 
 uses
@@ -48,7 +56,7 @@ uses
   {$IFDEF MSWINDOWS}
   Winapi.Windows;
   {$ELSE}
-  System.Classes;
+  System.Classes, Posix.Pthread;
   {$ENDIF}
 
 { TOasisSpinLock }
@@ -122,6 +130,15 @@ end;
 procedure TOasisRWSpinLock.LeaveWrite;
 begin
   TInterlocked.Exchange(FState, 0);
+end;
+
+function OasisCurrentThreadID: TThreadID;
+begin
+  {$IFDEF MSWINDOWS}
+  Result := OasisWinGetCurrentThreadId;
+  {$ELSE}
+  Result := TThreadID(pthread_self);
+  {$ENDIF}
 end;
 
 end.

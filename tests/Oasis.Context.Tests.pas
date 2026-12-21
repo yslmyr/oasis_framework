@@ -81,6 +81,9 @@ type
 
     [Test]
     procedure Duplicate_Name_Reload_And_Unload_Target_Last_Matching_Entry;
+
+    [Test]
+    procedure EventBusFactory_Getter_Returns_Current_Factory;
   end;
 
 implementation
@@ -906,6 +909,53 @@ begin
   finally
     Ctx.Dispose;
   end;
+end;
+
+procedure TContextTests.EventBusFactory_Getter_Returns_Current_Factory;
+var
+  LPrev, LGot: TEventBusFactory;
+  LCalls: Integer;
+  LScope: IEffectScope;
+  LBus: IEventBus;
+  Ctx: IContext;
+begin
+  LPrev := TContext.EventBusFactory();
+  LCalls := 0;
+  try
+    TContext.SetEventBusFactory(nil);
+    LGot := TContext.EventBusFactory();
+    Assert.IsFalse(Assigned(LGot));
+
+    TContext.SetEventBusFactory(
+      function(AOwner: IEffectScope; AParent: IEventBus): IEventBus
+      begin
+        Inc(LCalls);
+        Result := TEventBus.Create(AOwner, AParent);
+      end);
+    LGot := TContext.EventBusFactory();
+    Assert.IsTrue(Assigned(LGot));
+
+    LScope := TEffectScope.Create;
+    try
+      LBus := LGot(LScope, nil);
+      Assert.IsNotNull(LBus);
+      Assert.AreEqual<Integer>(1, LCalls);
+      LBus := nil;
+    finally
+      LScope.Dispose;
+    end;
+
+    Ctx := TContext.Create('factory-test');
+    try
+      Assert.AreEqual<Integer>(2, LCalls);
+    finally
+      Ctx.Dispose;
+    end;
+  finally
+    TContext.SetEventBusFactory(LPrev);
+  end;
+  LGot := TContext.EventBusFactory();
+  Assert.AreEqual(Assigned(LPrev), Assigned(LGot));
 end;
 
 initialization

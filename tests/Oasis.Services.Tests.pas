@@ -61,6 +61,9 @@ type
 
     [Test]
     procedure Reentrant_Destroy_Outside_Spinlock_Does_Not_Deadlock;
+
+    [Test]
+    procedure External_Scope_Outliving_Registry_Dispose_Is_Safe;
   end;
 
 implementation
@@ -647,6 +650,57 @@ begin
       Assert.AreEqual<Integer>(99, (LLoserRes as ICounter).Value);
       Assert.AreEqual<Integer>(1, TInterlocked.CompareExchange(LHits, 0, 0), 'Resolve losing build');
     end);
+end;
+
+type
+  TTrackingServiceRegistry = class(TServiceRegistry)
+  public
+    class var DestroyCount: Integer;
+    destructor Destroy; override;
+  end;
+
+destructor TTrackingServiceRegistry.Destroy;
+begin
+  TInterlocked.Increment(DestroyCount);
+  inherited Destroy;
+end;
+
+procedure TServicesTests.External_Scope_Outliving_Registry_Dispose_Is_Safe;
+var
+  LScope: IEffectScope;
+  LReg: IServiceRegistry;
+  LAliveScope: IEffectScope;
+  LAliveReg: IServiceRegistry;
+  LRemoved: Boolean;
+begin
+  TTrackingServiceRegistry.DestroyCount := 0;
+  LScope := TEffectScope.Create;
+  LReg := TTrackingServiceRegistry.Create(nil);
+  LReg.SetOwnerScope(LScope);
+  LReg.Register(ICounter, TCounter.Create(42));
+  Assert.AreEqual<Integer>(42, (LReg.Get(ICounter) as ICounter).Value);
+  { Release the registry before disposing the external scope (P1-1). }
+  LReg := nil;
+  Assert.AreEqual<Integer>(1, TTrackingServiceRegistry.DestroyCount,
+    'registry must be destroyed without a cleanup refcount cycle');
+  { Must be a safe no-op with no AV. }
+  LScope.Dispose;
+
+  { Sanity check: when registry outlives scope, cleanup still unregisters. }
+  LRemoved := False;
+  LAliveScope := TEffectScope.Create;
+  LAliveReg := TServiceRegistry.Create(nil);
+  LAliveReg.SetOwnerScope(LAliveScope);
+  LAliveReg.SetOnServiceRemoved(
+    procedure(const AGUID: TGUID)
+    begin
+      LRemoved := True;
+    end);
+  LAliveReg.Register(ICounter, TCounter.Create(7));
+  LAliveScope.Dispose;
+  Assert.IsTrue(LRemoved, 'cleanup must still remove service while registry is alive');
+  Assert.IsFalse(LAliveReg.Has(ICounter));
+  LAliveReg := nil;
 end;
 
 initialization

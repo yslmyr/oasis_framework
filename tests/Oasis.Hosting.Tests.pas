@@ -112,6 +112,30 @@ type
 
     [Test]
     procedure Host_Unload_SelfRemounting_Raises_EOasisError_At_MaxPasses;
+
+    [Test]
+    procedure Mount_DepsSatisfiedException_RecordsFailure_And_SourceMountRollsBack;
+
+    [Test]
+    procedure MountSource_SelfUnloadInApply_DefersLoaderUnloadUntilReturn;
+
+    [Test]
+    procedure Apply_CallingShutdown_DoesNotAV_Or_UnloadEarly;
+
+    [Test]
+    procedure RescanPending_ApplyRegistersService_ActivatesOnceWithoutRecursion;
+
+    [Test]
+    procedure RescanPending_ReentrantUnload_PreventsOtherPendingActivation;
+
+    [Test]
+    procedure Start_Reentrancy_And_ShutdownInStarting;
+
+    [Test]
+    procedure Shutdown_BC1_StoppingListener_CannotMountOrStart_And_ExceptionStillDisposes;
+
+    [Test]
+    procedure MountSource_RollbackSafetyGate_ApplyAndNameFail_And_NonDisposedBlocksUnload;
   end;
 
 implementation
@@ -1834,6 +1858,1085 @@ begin
     Host.Shutdown;
   finally
     LActive := False;
+    Host.Free;
+  end;
+end;
+
+type
+  IExtraHostSvc = interface
+    ['{77777777-0000-0000-0000-000000000077}']
+  end;
+
+  TExtraHostSvcImpl = class(TInterfacedObject, IExtraHostSvc)
+  end;
+
+  TDepsFailPlugin = class(TOasisPlugin)
+  strict private
+    FMessage: string;
+    FAliveCount: PInteger;
+  public
+    constructor Create(const AName, AMessage: string; AAliveCount: PInteger = nil);
+    destructor Destroy; override;
+    function Inject: TArray<TGUID>; override;
+    procedure Apply(const Ctx: IContext); override;
+  end;
+
+  TDepsFailLoader = class(TInterfacedObject, IPluginLoader)
+  strict private
+    FMessage: string;
+    FAliveCount: PInteger;
+    FUnloadCount: PInteger;
+    FAliveAtUnload: PInteger;
+  public
+    constructor Create(const AMessage: string;
+      AAliveCount, AUnloadCount, AAliveAtUnload: PInteger);
+    function Kind: string;
+    function Load(const ASource: string): TPluginFactory;
+    procedure Unload(const AFactory: TPluginFactory);
+  end;
+
+  TSelfUnloadApplyPlugin = class(TOasisPlugin)
+  strict private
+    FHost: THost;
+    FUnloadCount: PInteger;
+    FUnloadResult: PBoolean;
+    FUnloadCallsInApply: PInteger;
+    FStateInApply: PFiberState;
+  public
+    constructor Create(const AName: string; AHost: THost;
+      AUnloadCount, AUnloadCallsInApply: PInteger;
+      AUnloadResult: PBoolean; AStateInApply: PFiberState);
+    procedure Apply(const Ctx: IContext); override;
+  end;
+
+  TSelfUnloadApplyLoader = class(TInterfacedObject, IPluginLoader)
+  strict private
+    FHost: THost;
+    FUnloadCount: PInteger;
+    FUnloadResult: PBoolean;
+    FUnloadCallsInApply: PInteger;
+    FStateInApply: PFiberState;
+  public
+    constructor Create(AHost: THost;
+      AUnloadCount, AUnloadCallsInApply: PInteger;
+      AUnloadResult: PBoolean; AStateInApply: PFiberState);
+    function Kind: string;
+    function Load(const ASource: string): TPluginFactory;
+    procedure Unload(const AFactory: TPluginFactory);
+  end;
+
+  TShutdownInApplyPlugin = class(TOasisPlugin)
+  strict private
+    FHost: THost;
+    FDoSelfUnload: Boolean;
+    FUnloadCount: PInteger;
+    FUnloadCallsInApply: PInteger;
+    FMountAfterShutdownRaised: PBoolean;
+  public
+    constructor Create(const AName: string; AHost: THost; ADoSelfUnload: Boolean;
+      AUnloadCount, AUnloadCallsInApply: PInteger;
+      AMountAfterShutdownRaised: PBoolean);
+    procedure Apply(const Ctx: IContext); override;
+  end;
+
+  TShutdownInApplyLoader = class(TInterfacedObject, IPluginLoader)
+  strict private
+    FHost: THost;
+    FDoSelfUnload: Boolean;
+    FUnloadCount: PInteger;
+    FUnloadCallsInApply: PInteger;
+    FMountAfterShutdownRaised: PBoolean;
+  public
+    constructor Create(AHost: THost; ADoSelfUnload: Boolean;
+      AUnloadCount, AUnloadCallsInApply: PInteger;
+      AMountAfterShutdownRaised: PBoolean);
+    function Kind: string;
+    function Load(const ASource: string): TPluginFactory;
+    procedure Unload(const AFactory: TPluginFactory);
+  end;
+
+  TRegisterOnActivatePlugin = class(TOasisPlugin)
+  strict private
+    FApplyCount: PInteger;
+  public
+    constructor Create(const AName: string; AApplyCount: PInteger);
+    procedure Apply(const Ctx: IContext); override;
+  end;
+
+  TUnloadOtherPendingPlugin = class(TOasisPlugin)
+  strict private
+    FHost: THost;
+    FTargetName: string;
+    FApplyCount: PInteger;
+    FTargetUnloadCount: PInteger;
+    FTargetUnloadInApply: PInteger;
+  public
+    constructor Create(const AName, ATargetName: string; AHost: THost;
+      AApplyCount, ATargetUnloadCount, ATargetUnloadInApply: PInteger);
+    procedure Apply(const Ctx: IContext); override;
+  end;
+
+  TCountingPendingLoader = class(TInterfacedObject, IPluginLoader)
+  strict private
+    FApplyCount: PInteger;
+    FUnloadCount: PInteger;
+  public
+    constructor Create(AApplyCount, AUnloadCount: PInteger);
+    function Kind: string;
+    function Load(const ASource: string): TPluginFactory;
+    procedure Unload(const AFactory: TPluginFactory);
+  end;
+
+  TCountingPendingPlugin = class(TOasisPlugin)
+  strict private
+    FApplyCount: PInteger;
+  public
+    constructor Create(const AName: string; AApplyCount: PInteger);
+    procedure Apply(const Ctx: IContext); override;
+  end;
+
+  TCleanupFlagPlugin = class(TOasisPlugin)
+  strict private
+    FCleanupRan: PBoolean;
+  public
+    constructor Create(const AName: string; ACleanupRan: PBoolean);
+    procedure Apply(const Ctx: IContext); override;
+  end;
+
+  TDisposableCallback = class(TInterfacedObject)
+  strict private
+    FOnDestroy: TProc;
+  public
+    constructor Create(const AOnDestroy: TProc);
+    destructor Destroy; override;
+  end;
+
+  TGateProbePlugin = class(TOasisPlugin)
+  strict private
+    FAliveCount: PInteger;
+    FNameCalls: Integer;
+    FThrowOnNameCall: Integer;
+    FThrowApply: Boolean;
+  public
+    constructor Create(const AName: string; AAliveCount: PInteger;
+      AThrowOnNameCall: Integer; AThrowApply: Boolean);
+    destructor Destroy; override;
+    function PluginName: string; override;
+    procedure Apply(const Ctx: IContext); override;
+  end;
+
+  TGateFirstPlugin = class(TOasisPlugin)
+  strict private
+    FOnDispose: TProc;
+  public
+    constructor Create(const AName: string; const AOnDispose: TProc);
+    procedure Apply(const Ctx: IContext); override;
+  end;
+
+  TGateProbeLoader = class(TInterfacedObject, IPluginLoader)
+  strict private
+    FHost: THost;
+    FUseSecondPlugin: PBoolean;
+    FFirstOnDispose: TProc;
+    FAliveCount: PInteger;
+    FUnloadCount: PInteger;
+    FStateAtUnload: PFiberState;
+    FAliveAtUnload: PInteger;
+    FFailedAtUnload: TList<string>;
+  public
+    constructor Create(AHost: THost; AUseSecondPlugin: PBoolean;
+      const AFirstOnDispose: TProc;
+      AAliveCount, AUnloadCount, AAliveAtUnload: PInteger;
+      AStateAtUnload: PFiberState; AFailedAtUnload: TList<string>);
+    function Kind: string;
+    function Load(const ASource: string): TPluginFactory;
+    procedure Unload(const AFactory: TPluginFactory);
+  end;
+
+{ TDepsFailPlugin }
+
+constructor TDepsFailPlugin.Create(const AName, AMessage: string;
+  AAliveCount: PInteger);
+begin
+  inherited Create(AName);
+  FMessage := AMessage;
+  FAliveCount := AAliveCount;
+  if FAliveCount <> nil then
+    Inc(FAliveCount^);
+end;
+
+destructor TDepsFailPlugin.Destroy;
+begin
+  if FAliveCount <> nil then
+    Dec(FAliveCount^);
+  inherited Destroy;
+end;
+
+function TDepsFailPlugin.Inject: TArray<TGUID>;
+begin
+  raise EOasisInjectError.Create(FMessage);
+end;
+
+procedure TDepsFailPlugin.Apply(const Ctx: IContext);
+begin
+  { empty concrete override to avoid W1020 }
+end;
+
+{ TDepsFailLoader }
+
+constructor TDepsFailLoader.Create(const AMessage: string;
+  AAliveCount, AUnloadCount, AAliveAtUnload: PInteger);
+begin
+  inherited Create;
+  FMessage := AMessage;
+  FAliveCount := AAliveCount;
+  FUnloadCount := AUnloadCount;
+  FAliveAtUnload := AAliveAtUnload;
+end;
+
+function TDepsFailLoader.Kind: string;
+begin
+  Result := 'depsfail';
+end;
+
+function TDepsFailLoader.Load(const ASource: string): TPluginFactory;
+var
+  LName, LMsg: string;
+  LAlive: PInteger;
+begin
+  LName := ASource;
+  LMsg := FMessage;
+  LAlive := FAliveCount;
+  Result := function: IPlugin
+            begin
+              Result := TDepsFailPlugin.Create(LName, LMsg, LAlive);
+            end;
+end;
+
+procedure TDepsFailLoader.Unload(const AFactory: TPluginFactory);
+begin
+  if FAliveAtUnload <> nil then
+    FAliveAtUnload^ := FAliveCount^;
+  Inc(FUnloadCount^);
+end;
+
+{ TSelfUnloadApplyPlugin }
+
+constructor TSelfUnloadApplyPlugin.Create(const AName: string; AHost: THost;
+  AUnloadCount, AUnloadCallsInApply: PInteger;
+  AUnloadResult: PBoolean; AStateInApply: PFiberState);
+begin
+  inherited Create(AName);
+  FHost := AHost;
+  FUnloadCount := AUnloadCount;
+  FUnloadCallsInApply := AUnloadCallsInApply;
+  FUnloadResult := AUnloadResult;
+  FStateInApply := AStateInApply;
+end;
+
+procedure TSelfUnloadApplyPlugin.Apply(const Ctx: IContext);
+begin
+  FUnloadResult^ := FHost.Unload(PluginName);
+  FUnloadCallsInApply^ := FUnloadCount^;
+  FStateInApply^ := FHost.PluginState(PluginName);
+end;
+
+{ TSelfUnloadApplyLoader }
+
+constructor TSelfUnloadApplyLoader.Create(AHost: THost;
+  AUnloadCount, AUnloadCallsInApply: PInteger;
+  AUnloadResult: PBoolean; AStateInApply: PFiberState);
+begin
+  inherited Create;
+  FHost := AHost;
+  FUnloadCount := AUnloadCount;
+  FUnloadCallsInApply := AUnloadCallsInApply;
+  FUnloadResult := AUnloadResult;
+  FStateInApply := AStateInApply;
+end;
+
+function TSelfUnloadApplyLoader.Kind: string;
+begin
+  Result := 'selfunload';
+end;
+
+function TSelfUnloadApplyLoader.Load(const ASource: string): TPluginFactory;
+var
+  LName: string;
+  LHost: THost;
+  LUnloadCount, LUnloadCallsInApply: PInteger;
+  LUnloadResult: PBoolean;
+  LStateInApply: PFiberState;
+begin
+  LName := ASource;
+  LHost := FHost;
+  LUnloadCount := FUnloadCount;
+  LUnloadCallsInApply := FUnloadCallsInApply;
+  LUnloadResult := FUnloadResult;
+  LStateInApply := FStateInApply;
+  Result := function: IPlugin
+            begin
+              Result := TSelfUnloadApplyPlugin.Create(LName, LHost,
+                LUnloadCount, LUnloadCallsInApply, LUnloadResult, LStateInApply);
+            end;
+end;
+
+procedure TSelfUnloadApplyLoader.Unload(const AFactory: TPluginFactory);
+begin
+  Inc(FUnloadCount^);
+end;
+
+{ TShutdownInApplyPlugin }
+
+constructor TShutdownInApplyPlugin.Create(const AName: string; AHost: THost;
+  ADoSelfUnload: Boolean; AUnloadCount, AUnloadCallsInApply: PInteger;
+  AMountAfterShutdownRaised: PBoolean);
+begin
+  inherited Create(AName);
+  FHost := AHost;
+  FDoSelfUnload := ADoSelfUnload;
+  FUnloadCount := AUnloadCount;
+  FUnloadCallsInApply := AUnloadCallsInApply;
+  FMountAfterShutdownRaised := AMountAfterShutdownRaised;
+end;
+
+procedure TShutdownInApplyPlugin.Apply(const Ctx: IContext);
+begin
+  if FDoSelfUnload then
+    FHost.Unload(PluginName);
+  FHost.Shutdown;
+  if FUnloadCallsInApply <> nil then
+    FUnloadCallsInApply^ := FUnloadCount^;
+  if FMountAfterShutdownRaised <> nil then
+  try
+    FHost.Mount(TGreeterPlugin.Create);
+  except
+    on EOasisError do
+      FMountAfterShutdownRaised^ := True;
+  end;
+end;
+
+{ TShutdownInApplyLoader }
+
+constructor TShutdownInApplyLoader.Create(AHost: THost; ADoSelfUnload: Boolean;
+  AUnloadCount, AUnloadCallsInApply: PInteger;
+  AMountAfterShutdownRaised: PBoolean);
+begin
+  inherited Create;
+  FHost := AHost;
+  FDoSelfUnload := ADoSelfUnload;
+  FUnloadCount := AUnloadCount;
+  FUnloadCallsInApply := AUnloadCallsInApply;
+  FMountAfterShutdownRaised := AMountAfterShutdownRaised;
+end;
+
+function TShutdownInApplyLoader.Kind: string;
+begin
+  Result := 'shutself';
+end;
+
+function TShutdownInApplyLoader.Load(const ASource: string): TPluginFactory;
+var
+  LName: string;
+  LHost: THost;
+  LDoSelfUnload: Boolean;
+  LUnloadCount, LUnloadCallsInApply: PInteger;
+  LMountAfterShutdownRaised: PBoolean;
+begin
+  LName := ASource;
+  LHost := FHost;
+  LDoSelfUnload := FDoSelfUnload;
+  LUnloadCount := FUnloadCount;
+  LUnloadCallsInApply := FUnloadCallsInApply;
+  LMountAfterShutdownRaised := FMountAfterShutdownRaised;
+  Result := function: IPlugin
+            begin
+              Result := TShutdownInApplyPlugin.Create(LName, LHost,
+                LDoSelfUnload, LUnloadCount, LUnloadCallsInApply,
+                LMountAfterShutdownRaised);
+            end;
+end;
+
+procedure TShutdownInApplyLoader.Unload(const AFactory: TPluginFactory);
+begin
+  Inc(FUnloadCount^);
+end;
+
+{ TRegisterOnActivatePlugin }
+
+constructor TRegisterOnActivatePlugin.Create(const AName: string;
+  AApplyCount: PInteger);
+begin
+  inherited Create(AName);
+  FApplyCount := AApplyCount;
+  AddInject(IGreeter);
+end;
+
+procedure TRegisterOnActivatePlugin.Apply(const Ctx: IContext);
+begin
+  Inc(FApplyCount^);
+  Ctx.Services.Register(IExtraHostSvc, TExtraHostSvcImpl.Create);
+end;
+
+{ TUnloadOtherPendingPlugin }
+
+constructor TUnloadOtherPendingPlugin.Create(const AName, ATargetName: string;
+  AHost: THost; AApplyCount, ATargetUnloadCount, ATargetUnloadInApply: PInteger);
+begin
+  inherited Create(AName);
+  FHost := AHost;
+  FTargetName := ATargetName;
+  FApplyCount := AApplyCount;
+  FTargetUnloadCount := ATargetUnloadCount;
+  FTargetUnloadInApply := ATargetUnloadInApply;
+  AddInject(IGreeter);
+end;
+
+procedure TUnloadOtherPendingPlugin.Apply(const Ctx: IContext);
+begin
+  Inc(FApplyCount^);
+  FHost.Unload(FTargetName);
+  FTargetUnloadInApply^ := FTargetUnloadCount^;
+end;
+
+{ TCountingPendingPlugin }
+
+constructor TCountingPendingPlugin.Create(const AName: string;
+  AApplyCount: PInteger);
+begin
+  inherited Create(AName);
+  FApplyCount := AApplyCount;
+  AddInject(IGreeter);
+end;
+
+procedure TCountingPendingPlugin.Apply(const Ctx: IContext);
+begin
+  Inc(FApplyCount^);
+end;
+
+{ TCountingPendingLoader }
+
+constructor TCountingPendingLoader.Create(AApplyCount, AUnloadCount: PInteger);
+begin
+  inherited Create;
+  FApplyCount := AApplyCount;
+  FUnloadCount := AUnloadCount;
+end;
+
+function TCountingPendingLoader.Kind: string;
+begin
+  Result := 'sec';
+end;
+
+function TCountingPendingLoader.Load(const ASource: string): TPluginFactory;
+var
+  LName: string;
+  LApplyCount: PInteger;
+begin
+  LName := ASource;
+  LApplyCount := FApplyCount;
+  Result := function: IPlugin
+            begin
+              Result := TCountingPendingPlugin.Create(LName, LApplyCount);
+            end;
+end;
+
+procedure TCountingPendingLoader.Unload(const AFactory: TPluginFactory);
+begin
+  Inc(FUnloadCount^);
+end;
+
+{ TCleanupFlagPlugin }
+
+constructor TCleanupFlagPlugin.Create(const AName: string; ACleanupRan: PBoolean);
+begin
+  inherited Create(AName);
+  FCleanupRan := ACleanupRan;
+end;
+
+procedure TCleanupFlagPlugin.Apply(const Ctx: IContext);
+var
+  LFlag: PBoolean;
+begin
+  LFlag := FCleanupRan;
+  Ctx.Effects.AddCleanup(procedure begin LFlag^ := True; end);
+end;
+
+{ TDisposableCallback }
+
+constructor TDisposableCallback.Create(const AOnDestroy: TProc);
+begin
+  inherited Create;
+  FOnDestroy := AOnDestroy;
+end;
+
+destructor TDisposableCallback.Destroy;
+begin
+  if Assigned(FOnDestroy) then
+    FOnDestroy();
+  inherited Destroy;
+end;
+
+{ TGateProbePlugin }
+
+constructor TGateProbePlugin.Create(const AName: string; AAliveCount: PInteger;
+  AThrowOnNameCall: Integer; AThrowApply: Boolean);
+begin
+  inherited Create(AName);
+  FAliveCount := AAliveCount;
+  FThrowOnNameCall := AThrowOnNameCall;
+  FThrowApply := AThrowApply;
+  if FAliveCount <> nil then
+    Inc(FAliveCount^);
+end;
+
+destructor TGateProbePlugin.Destroy;
+begin
+  if FAliveCount <> nil then
+    Dec(FAliveCount^);
+  inherited Destroy;
+end;
+
+function TGateProbePlugin.PluginName: string;
+begin
+  Inc(FNameCalls);
+  if (FThrowOnNameCall > 0) and (FNameCalls = FThrowOnNameCall) then
+    raise Exception.Create('name-boom');
+  Result := inherited PluginName;
+end;
+
+procedure TGateProbePlugin.Apply(const Ctx: IContext);
+begin
+  if FThrowApply then
+    raise Exception.Create('apply-boom');
+end;
+
+{ TGateFirstPlugin }
+
+constructor TGateFirstPlugin.Create(const AName: string; const AOnDispose: TProc);
+begin
+  inherited Create(AName);
+  FOnDispose := AOnDispose;
+end;
+
+procedure TGateFirstPlugin.Apply(const Ctx: IContext);
+var
+  LOnDispose: TProc;
+begin
+  LOnDispose := FOnDispose;
+  FOnDispose := nil;
+  Ctx.Effects.AddDisposable(TDisposableCallback.Create(LOnDispose));
+end;
+
+{ TGateProbeLoader }
+
+constructor TGateProbeLoader.Create(AHost: THost; AUseSecondPlugin: PBoolean;
+  const AFirstOnDispose: TProc;
+  AAliveCount, AUnloadCount, AAliveAtUnload: PInteger;
+  AStateAtUnload: PFiberState; AFailedAtUnload: TList<string>);
+begin
+  inherited Create;
+  FHost := AHost;
+  FUseSecondPlugin := AUseSecondPlugin;
+  FFirstOnDispose := AFirstOnDispose;
+  FAliveCount := AAliveCount;
+  FUnloadCount := AUnloadCount;
+  FAliveAtUnload := AAliveAtUnload;
+  FStateAtUnload := AStateAtUnload;
+  FFailedAtUnload := AFailedAtUnload;
+end;
+
+function TGateProbeLoader.Kind: string;
+begin
+  Result := 'gate';
+end;
+
+function TGateProbeLoader.Load(const ASource: string): TPluginFactory;
+var
+  LName: string;
+  LUseSecond: PBoolean;
+  LOnDispose: TProc;
+  LAlive: PInteger;
+begin
+  LName := ASource;
+  LUseSecond := FUseSecondPlugin;
+  LOnDispose := FFirstOnDispose;
+  LAlive := FAliveCount;
+  if (LUseSecond <> nil) and (not LUseSecond^) then
+    Result := function: IPlugin
+              begin
+                Result := TGateFirstPlugin.Create(LName, LOnDispose);
+              end
+  else
+    Result := function: IPlugin
+              begin
+                Result := TGateProbePlugin.Create(LName, LAlive, 3, True);
+              end;
+end;
+
+procedure TGateProbeLoader.Unload(const AFactory: TPluginFactory);
+var
+  LFailed: TArray<string>;
+  LItem: string;
+begin
+  if FStateAtUnload <> nil then
+    FStateAtUnload^ := FHost.PluginState('boom');
+  if FAliveAtUnload <> nil then
+    FAliveAtUnload^ := FAliveCount^;
+  if FFailedAtUnload <> nil then
+  begin
+    FFailedAtUnload.Clear;
+    LFailed := FHost.FailedPlugins;
+    for LItem in LFailed do
+      FFailedAtUnload.Add(LItem);
+  end;
+  Inc(FUnloadCount^);
+end;
+
+procedure THostTests.Mount_DepsSatisfiedException_RecordsFailure_And_SourceMountRollsBack;
+var
+  Host: THost;
+  LFailedEvents, LAlive, LUnloadCount, LAliveAtUnload: Integer;
+  LFailedName, LFailedMsg: string;
+begin
+  LFailedEvents := 0;
+  LFailedName := '';
+  LFailedMsg := '';
+  Host := THost.Create;
+  try
+    Host.Root.Events.On(EV_HOST_PLUGIN_FAILED,
+      procedure(const A: array of const)
+      begin
+        Inc(LFailedEvents);
+        if Length(A) >= 2 then
+        begin
+          LFailedName := string(A[0].VUnicodeString);
+          LFailedMsg := string(A[1].VUnicodeString);
+        end;
+      end);
+    Host.Mount(TDepsFailPlugin.Create('bad-deps', 'deps-boom'));
+    Assert.AreEqual<Integer>(1, LFailedEvents);
+    Assert.AreEqual('bad-deps', LFailedName);
+    Assert.AreEqual('deps-boom', LFailedMsg);
+    Assert.AreEqual<Integer>(1, Integer(Length(Host.FailedPlugins)));
+    Assert.AreEqual('bad-deps', Host.FailedPlugins[0]);
+    Assert.AreEqual(fsDisposed, Host.PluginState('bad-deps'));
+    Assert.AreEqual<Integer>(0, Integer(Length(Host.PendingPlugins)));
+    Host.Shutdown;
+  finally
+    Host.Free;
+  end;
+
+  LFailedEvents := 0;
+  LFailedName := '';
+  LFailedMsg := '';
+  LAlive := 0;
+  LUnloadCount := 0;
+  LAliveAtUnload := -1;
+  Host := THost.Create;
+  try
+    Host.Root.Events.On(EV_HOST_PLUGIN_FAILED,
+      procedure(const A: array of const)
+      begin
+        Inc(LFailedEvents);
+        if Length(A) >= 2 then
+        begin
+          LFailedName := string(A[0].VUnicodeString);
+          LFailedMsg := string(A[1].VUnicodeString);
+        end;
+      end);
+    Host.Use(TDepsFailLoader.Create('src-deps-boom', @LAlive, @LUnloadCount,
+      @LAliveAtUnload));
+    Host.Mount('depsfail:bad-src-deps');
+    Assert.AreEqual<Integer>(1, LFailedEvents);
+    Assert.AreEqual('bad-src-deps', LFailedName);
+    Assert.AreEqual('src-deps-boom', LFailedMsg);
+    Assert.AreEqual<Integer>(1, LUnloadCount);
+    Assert.AreEqual<Integer>(0, LAliveAtUnload);
+    Assert.AreEqual<Integer>(0, LAlive);
+    Assert.AreEqual<Integer>(1, Integer(Length(Host.FailedPlugins)));
+    Assert.AreEqual('bad-src-deps', Host.FailedPlugins[0]);
+    Assert.AreEqual(fsDisposed, Host.PluginState('bad-src-deps'));
+    Assert.IsTrue(Host.Unload('bad-src-deps'));
+    Assert.AreEqual<Integer>(1, LUnloadCount);
+    Assert.AreEqual<Integer>(0, Integer(Length(Host.FailedPlugins)));
+    Host.Shutdown;
+  finally
+    Host.Free;
+  end;
+end;
+
+procedure THostTests.MountSource_SelfUnloadInApply_DefersLoaderUnloadUntilReturn;
+var
+  Host: THost;
+  LUnloadCount, LUnloadCallsInApply: Integer;
+  LUnloadResult: Boolean;
+  LStateInApply: TFiberState;
+begin
+  LUnloadCount := 0;
+  LUnloadCallsInApply := -1;
+  LUnloadResult := False;
+  LStateInApply := fsActive;
+  Host := THost.Create;
+  try
+    Host.Use(TSelfUnloadApplyLoader.Create(Host, @LUnloadCount,
+      @LUnloadCallsInApply, @LUnloadResult, @LStateInApply));
+    Host.Mount('selfunload:self');
+    Assert.IsTrue(LUnloadResult);
+    Assert.AreEqual<Integer>(0, LUnloadCallsInApply);
+    Assert.AreEqual(fsDisposed, LStateInApply);
+    Assert.AreEqual<Integer>(1, LUnloadCount);
+    Assert.AreEqual(fsDisposed, Host.PluginState('self'));
+    Assert.IsFalse(Host.Unload('self'));
+    Assert.AreEqual<Integer>(1, LUnloadCount);
+    Host.Shutdown;
+  finally
+    Host.Free;
+  end;
+end;
+
+procedure THostTests.Apply_CallingShutdown_DoesNotAV_Or_UnloadEarly;
+var
+  Host: THost;
+  LUnloadCount, LUnloadCallsInApply: Integer;
+  LMountAfterShutdownRaised: Boolean;
+begin
+  LUnloadCount := 0;
+  LUnloadCallsInApply := -1;
+  LMountAfterShutdownRaised := False;
+  Host := THost.Create;
+  try
+    Host.Use(TShutdownInApplyLoader.Create(Host, True, @LUnloadCount,
+      @LUnloadCallsInApply, @LMountAfterShutdownRaised));
+    Host.Mount('shutself:shut');
+    Assert.IsTrue(LMountAfterShutdownRaised);
+    Assert.AreEqual<Integer>(0, LUnloadCallsInApply);
+    Assert.AreEqual<Integer>(1, LUnloadCount);
+  finally
+    Host.Free;
+  end;
+
+  LUnloadCount := 0;
+  LUnloadCallsInApply := -1;
+  LMountAfterShutdownRaised := False;
+  Host := THost.Create;
+  try
+    Host.Use(TShutdownInApplyLoader.Create(Host, False, @LUnloadCount,
+      @LUnloadCallsInApply, @LMountAfterShutdownRaised));
+    Host.Mount('shutself:shut2');
+    Assert.IsTrue(LMountAfterShutdownRaised);
+    Assert.AreEqual<Integer>(0, LUnloadCallsInApply);
+    Assert.AreEqual<Integer>(0, LUnloadCount);
+  finally
+    Host.Free;
+  end;
+end;
+
+procedure THostTests.RescanPending_ApplyRegistersService_ActivatesOnceWithoutRecursion;
+var
+  Host: THost;
+  LApplyCount: Integer;
+begin
+  LApplyCount := 0;
+  Host := THost.Create;
+  try
+    Host.Mount(TRegisterOnActivatePlugin.Create('p-b1', @LApplyCount));
+    Assert.AreEqual<Integer>(1, Integer(Length(Host.PendingPlugins)));
+    Host.Mount(TGreeterPlugin.Create);
+    Assert.AreEqual<Integer>(1, LApplyCount);
+    Assert.AreEqual(fsActive, Host.PluginState('p-b1'));
+    Assert.AreEqual<Integer>(0, Integer(Length(Host.PendingPlugins)));
+    Host.Shutdown;
+  finally
+    Host.Free;
+  end;
+end;
+
+procedure THostTests.RescanPending_ReentrantUnload_PreventsOtherPendingActivation;
+var
+  Host: THost;
+  LFirstApply, LSecondApply, LSecondUnload, LSecondUnloadInApply: Integer;
+begin
+  LFirstApply := 0;
+  LSecondApply := 0;
+  LSecondUnload := 0;
+  LSecondUnloadInApply := -1;
+  Host := THost.Create;
+  try
+    Host.Use(TCountingPendingLoader.Create(@LSecondApply, @LSecondUnload));
+    Host.Mount(TUnloadOtherPendingPlugin.Create('p-first', 'p-second', Host,
+      @LFirstApply, @LSecondUnload, @LSecondUnloadInApply));
+    Host.Mount('sec:p-second');
+    Assert.AreEqual<Integer>(2, Integer(Length(Host.PendingPlugins)));
+    Host.Mount(TGreeterPlugin.Create);
+    Assert.AreEqual<Integer>(1, LFirstApply);
+    Assert.AreEqual<Integer>(0, LSecondApply);
+    Assert.AreEqual<Integer>(0, LSecondUnloadInApply);
+    Assert.AreEqual<Integer>(1, LSecondUnload);
+    Assert.AreEqual(fsDisposed, Host.PluginState('p-second'));
+    Assert.AreEqual<Integer>(0, Integer(Length(Host.PendingPlugins)));
+    Host.Shutdown;
+  finally
+    Host.Free;
+  end;
+end;
+
+procedure THostTests.Start_Reentrancy_And_ShutdownInStarting;
+var
+  Host: THost;
+  LStartingCount, LStartedCount, LStoppingCount: Integer;
+  LRaisedOnce: Boolean;
+begin
+  LStartingCount := 0;
+  LStartedCount := 0;
+  Host := THost.Create;
+  try
+    Host.Root.Events.On(EV_HOST_STARTING,
+      procedure(const A: array of const)
+      begin
+        Inc(LStartingCount);
+        Host.Start;
+      end);
+    Host.Root.Events.On(EV_HOST_STARTED,
+      procedure(const A: array of const)
+      begin
+        Inc(LStartedCount);
+      end);
+    Host.Start;
+    Assert.AreEqual<Integer>(1, LStartingCount);
+    Assert.AreEqual<Integer>(1, LStartedCount);
+    Host.Shutdown;
+  finally
+    Host.Free;
+  end;
+
+  LStartingCount := 0;
+  LStartedCount := 0;
+  LStoppingCount := 0;
+  Host := THost.Create;
+  try
+    Host.Root.Events.On(EV_HOST_STARTING,
+      procedure(const A: array of const)
+      begin
+        Inc(LStartingCount);
+        Host.Shutdown;
+      end);
+    Host.Root.Events.On(EV_HOST_STARTED,
+      procedure(const A: array of const)
+      begin
+        Inc(LStartedCount);
+      end);
+    Host.Root.Events.On(EV_HOST_STOPPING,
+      procedure(const A: array of const)
+      begin
+        Inc(LStoppingCount);
+      end);
+    Host.Start;
+    Assert.AreEqual<Integer>(1, LStartingCount);
+    Assert.AreEqual<Integer>(0, LStartedCount);
+    Assert.AreEqual<Integer>(0, LStoppingCount);
+    Assert.WillRaise(
+      procedure
+      begin
+        Host.Start;
+      end,
+      EOasisError);
+  finally
+    Host.Free;
+  end;
+
+  LStartingCount := 0;
+  LStartedCount := 0;
+  LRaisedOnce := False;
+  Host := THost.Create;
+  try
+    Host.Root.Events.On(EV_HOST_STARTING,
+      procedure(const A: array of const)
+      begin
+        Inc(LStartingCount);
+        if not LRaisedOnce then
+        begin
+          LRaisedOnce := True;
+          raise Exception.Create('start-fail-once');
+        end;
+      end);
+    Host.Root.Events.On(EV_HOST_STARTED,
+      procedure(const A: array of const)
+      begin
+        Inc(LStartedCount);
+      end);
+    Assert.WillRaise(
+      procedure
+      begin
+        Host.Start;
+      end,
+      EOasisEventError);
+    Assert.AreEqual<Integer>(1, LStartingCount);
+    Assert.AreEqual<Integer>(0, LStartedCount);
+    Host.Start;
+    Assert.AreEqual<Integer>(2, LStartingCount);
+    Assert.AreEqual<Integer>(1, LStartedCount);
+    Host.Shutdown;
+  finally
+    Host.Free;
+  end;
+end;
+
+procedure THostTests.Shutdown_BC1_StoppingListener_CannotMountOrStart_And_ExceptionStillDisposes;
+var
+  Host: THost;
+  LRoot: IContext;
+  LCleanupRan, LMountRaised, LStartRaised, LShutdownRaised: Boolean;
+  LMountErr, LStartErr, LShutdownErr: string;
+begin
+  LCleanupRan := False;
+  LMountRaised := False;
+  LStartRaised := False;
+  LShutdownRaised := False;
+  LMountErr := '';
+  LStartErr := '';
+  LShutdownErr := '';
+  Host := THost.Create;
+  LRoot := Host.Root;
+  try
+    Host.Mount(TCleanupFlagPlugin.Create('clean', @LCleanupRan));
+    Host.Root.Events.On(EV_HOST_STOPPING,
+      procedure(const A: array of const)
+      begin
+        try
+          Host.Mount(TGreeterPlugin.Create);
+        except
+          on E: EOasisError do
+          begin
+            LMountRaised := True;
+            LMountErr := E.Message;
+          end;
+        end;
+        try
+          Host.Start;
+        except
+          on E: EOasisError do
+          begin
+            LStartRaised := True;
+            LStartErr := E.Message;
+          end;
+        end;
+        raise Exception.Create('stopping-boom');
+      end);
+    Host.Start;
+    try
+      Host.Shutdown;
+    except
+      on E: EOasisEventError do
+      begin
+        LShutdownRaised := True;
+        LShutdownErr := E.Message;
+      end;
+    end;
+    Assert.IsTrue(LShutdownRaised);
+    Assert.IsTrue(Pos('stopping-boom', LShutdownErr) > 0,
+      'Expected stopping-boom in: ' + LShutdownErr);
+    Assert.IsTrue(LMountRaised);
+    Assert.AreEqual('Host has been shut down', LMountErr);
+    Assert.IsTrue(LStartRaised);
+    Assert.AreEqual('Host has been shut down', LStartErr);
+    Assert.IsTrue(LCleanupRan);
+    Assert.IsFalse(LRoot.IsActive);
+  finally
+    Host.Free;
+  end;
+  { Retained root must have host callbacks detached }
+  LRoot.Services.Register(IGreeter, TGreeterImpl.Create);
+  Assert.IsTrue(LRoot.Services.Unregister(IGreeter));
+  LRoot.Dispose;
+end;
+
+procedure THostTests.MountSource_RollbackSafetyGate_ApplyAndNameFail_And_NonDisposedBlocksUnload;
+var
+  Host: THost;
+  LFailedAtUnload: TList<string>;
+  LAlive, LUnloadCalls, LAliveAtUnload, LUnloadCallsAfterNested: Integer;
+  LStateAtUnload, LStateBeforeNested, LStateAfterNested: TFiberState;
+  LUseSecond: Boolean;
+  LAliveAfterNested: Integer;
+begin
+  { Case A: Apply raises + 3rd PluginName call raises in DoActivate -> bounded
+    FRoot.Unload reaches fsDisposed, downgrades FFailed to InRoot=False (no
+    ClassName duplicate), drops LPlugin (Alive=0), and then calls Loader.Unload. }
+  LFailedAtUnload := TList<string>.Create;
+  try
+    LAlive := 0;
+    LUnloadCalls := 0;
+    LAliveAtUnload := -1;
+    LStateAtUnload := fsActive;
+    LUseSecond := True;
+    Host := THost.Create;
+    try
+      Host.Use(TGateProbeLoader.Create(Host, @LUseSecond, nil,
+        @LAlive, @LUnloadCalls, @LAliveAtUnload, @LStateAtUnload, LFailedAtUnload));
+      Host.Mount('gate:boom');
+      Assert.AreEqual<Integer>(1, LUnloadCalls);
+      Assert.AreEqual(fsDisposed, LStateAtUnload);
+      Assert.AreEqual(fsDisposed, Host.PluginState('boom'));
+      Assert.AreEqual<Integer>(0, LAliveAtUnload);
+      Assert.AreEqual<Integer>(0, LAlive);
+      Assert.AreEqual<Integer>(1, Integer(LFailedAtUnload.Count));
+      Assert.AreEqual('boom', LFailedAtUnload[0]);
+      Assert.AreEqual<Integer>(1, Integer(Length(Host.FailedPlugins)));
+      Assert.AreEqual('boom', Host.FailedPlugins[0]);
+      { Second query confirms InRoot=False ownership survived fsDisposed }
+      Assert.AreEqual<Integer>(1, Integer(Length(Host.FailedPlugins)));
+      Assert.AreEqual('boom', Host.FailedPlugins[0]);
+      Assert.IsTrue(Host.Unload('boom'));
+      Assert.AreEqual<Integer>(1, LUnloadCalls);
+      Assert.AreEqual<Integer>(0, Integer(Length(Host.FailedPlugins)));
+      Host.Shutdown;
+    finally
+      Host.Free;
+    end;
+  finally
+    LFailedAtUnload.Free;
+  end;
+
+  { Case B: First plugin enters fsUnloading during Host.Unload('boom') and its
+    AddDisposable cleanup calls Host.Mount('gate:boom') whose Apply+Name fail.
+    Because PluginState('boom') remains fsUnloading (<> fsDisposed), the nested
+    Mount must NOT call Loader.Unload (0) and must keep binding in FLoaded so
+    the outer Host.Unload unloads both bindings (2). }
+  LAlive := 0;
+  LUnloadCalls := 0;
+  LUnloadCallsAfterNested := -1;
+  LAliveAfterNested := -1;
+  LStateBeforeNested := fsDisposed;
+  LStateAfterNested := fsDisposed;
+  LUseSecond := False;
+  Host := THost.Create;
+  try
+    Host.Use(TGateProbeLoader.Create(Host, @LUseSecond,
+      procedure
+      begin
+        LStateBeforeNested := Host.PluginState('boom');
+        LUseSecond := True;
+        Host.Mount('gate:boom');
+        LUnloadCallsAfterNested := LUnloadCalls;
+        LStateAfterNested := Host.PluginState('boom');
+        LAliveAfterNested := LAlive;
+      end,
+      @LAlive, @LUnloadCalls, nil, nil, nil));
+    Host.Mount('gate:boom');
+    Assert.AreEqual(fsActive, Host.PluginState('boom'));
+    Assert.AreEqual<Integer>(0, LUnloadCalls);
+
+    Assert.IsTrue(Host.Unload('boom'));
+    Assert.AreEqual(fsUnloading, LStateBeforeNested);
+    Assert.AreEqual(fsUnloading, LStateAfterNested);
+    Assert.AreEqual<Integer>(0, LUnloadCallsAfterNested);
+    Assert.AreEqual<Integer>(0, LAliveAfterNested);
+    Assert.AreEqual<Integer>(2, LUnloadCalls);
+    Assert.AreEqual(fsDisposed, Host.PluginState('boom'));
+    Assert.AreEqual<Integer>(0, LAlive);
+    Host.Shutdown;
+  finally
     Host.Free;
   end;
 end;
