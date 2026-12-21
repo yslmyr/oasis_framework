@@ -154,6 +154,12 @@ type
 
     [Test]
     procedure MountSource_SameNameFailure_PreservesHealthySiblingAndRollsBackFailedBinding;
+
+    [Test]
+    procedure MountSource_SameNameFailure_S1_ActiveTailAndCascade_RollsBackFailedSibling;
+
+    [Test]
+    procedure MountSource_SameNameFailure_S3_PreAppendRaise_And_S6_PreExistingFailed;
   end;
 
 implementation
@@ -3674,6 +3680,331 @@ begin
 
     Assert.IsTrue(Host.Unload('dup'));
     Assert.AreEqual(fsDisposed, Host.PluginState('dup'));
+    Assert.AreEqual<Integer>(2, LUnloadCalls);
+    Host.Shutdown;
+  finally
+    Host.Free;
+  end;
+end;
+
+type
+  TSiblingProbePlugin = class(TOasisPlugin)
+  strict private
+    FAliveCount: PInteger;
+    FApplyCount: PInteger;
+    FDisposeCount: PInteger;
+    FMarker: PBoolean;
+    FThrowOnNameCall: Integer;
+    FNameCalls: Integer;
+    FThrowApply: Boolean;
+  public
+    constructor Create(const AName: string;
+      AAliveCount, AApplyCount, ADisposeCount: PInteger;
+      AMarker: PBoolean; AThrowOnNameCall: Integer;
+      AThrowApply, ADepGreeter: Boolean);
+    destructor Destroy; override;
+    function PluginName: string; override;
+    procedure Apply(const Ctx: IContext); override;
+  end;
+
+  TSiblingProbeLoader = class(TInterfacedObject, IPluginLoader)
+  strict private
+    FUnloadCount: PInteger;
+    FAliveCount: PInteger;
+    FApplyCount: PInteger;
+    FDisposeCount: PInteger;
+    FMarker: PBoolean;
+    FThrowOnNameCall: Integer;
+    FThrowApply: Boolean;
+    FDepGreeter: Boolean;
+  public
+    constructor Create(AUnloadCount: PInteger);
+    procedure Configure(AAliveCount, AApplyCount, ADisposeCount: PInteger;
+      AMarker: PBoolean; AThrowOnNameCall: Integer;
+      AThrowApply, ADepGreeter: Boolean);
+    function Kind: string;
+    function Load(const ASource: string): TPluginFactory;
+    procedure Unload(const AFactory: TPluginFactory);
+  end;
+
+constructor TSiblingProbePlugin.Create(const AName: string;
+  AAliveCount, AApplyCount, ADisposeCount: PInteger;
+  AMarker: PBoolean; AThrowOnNameCall: Integer;
+  AThrowApply, ADepGreeter: Boolean);
+begin
+  inherited Create(AName);
+  FAliveCount := AAliveCount;
+  FApplyCount := AApplyCount;
+  FDisposeCount := ADisposeCount;
+  FMarker := AMarker;
+  FThrowOnNameCall := AThrowOnNameCall;
+  FThrowApply := AThrowApply;
+  if ADepGreeter then
+    AddInject(IGreeter);
+  if FAliveCount <> nil then
+    Inc(FAliveCount^);
+end;
+
+destructor TSiblingProbePlugin.Destroy;
+begin
+  if FAliveCount <> nil then
+    Dec(FAliveCount^);
+  inherited Destroy;
+end;
+
+function TSiblingProbePlugin.PluginName: string;
+begin
+  Inc(FNameCalls);
+  if (FThrowOnNameCall > 0) and (FNameCalls = FThrowOnNameCall) then
+    raise Exception.Create('sibling-name-boom');
+  Result := inherited PluginName;
+end;
+
+procedure TSiblingProbePlugin.Apply(const Ctx: IContext);
+var
+  LMarker: PBoolean;
+  LDisposeCount: PInteger;
+begin
+  if FApplyCount <> nil then
+    Inc(FApplyCount^);
+  if FThrowApply then
+    raise Exception.Create('sibling-apply-boom');
+  LMarker := FMarker;
+  LDisposeCount := FDisposeCount;
+  if LMarker <> nil then
+    LMarker^ := True;
+  Ctx.Effects.AddDisposable(TDisposableCallback.Create(
+    procedure
+    begin
+      if LMarker <> nil then
+        LMarker^ := False;
+      if LDisposeCount <> nil then
+        Inc(LDisposeCount^);
+    end));
+end;
+
+constructor TSiblingProbeLoader.Create(AUnloadCount: PInteger);
+begin
+  inherited Create;
+  FUnloadCount := AUnloadCount;
+end;
+
+procedure TSiblingProbeLoader.Configure(
+  AAliveCount, AApplyCount, ADisposeCount: PInteger;
+  AMarker: PBoolean; AThrowOnNameCall: Integer;
+  AThrowApply, ADepGreeter: Boolean);
+begin
+  FAliveCount := AAliveCount;
+  FApplyCount := AApplyCount;
+  FDisposeCount := ADisposeCount;
+  FMarker := AMarker;
+  FThrowOnNameCall := AThrowOnNameCall;
+  FThrowApply := AThrowApply;
+  FDepGreeter := ADepGreeter;
+end;
+
+function TSiblingProbeLoader.Kind: string;
+begin
+  Result := 'sib';
+end;
+
+function TSiblingProbeLoader.Load(const ASource: string): TPluginFactory;
+var
+  LName: string;
+  LAliveCount, LApplyCount, LDisposeCount: PInteger;
+  LMarker: PBoolean;
+  LThrowOnNameCall: Integer;
+  LThrowApply, LDepGreeter: Boolean;
+begin
+  LName := ASource;
+  LAliveCount := FAliveCount;
+  LApplyCount := FApplyCount;
+  LDisposeCount := FDisposeCount;
+  LMarker := FMarker;
+  LThrowOnNameCall := FThrowOnNameCall;
+  LThrowApply := FThrowApply;
+  LDepGreeter := FDepGreeter;
+  Result := function: IPlugin
+            begin
+              Result := TSiblingProbePlugin.Create(LName, LAliveCount,
+                LApplyCount, LDisposeCount, LMarker, LThrowOnNameCall,
+                LThrowApply, LDepGreeter);
+            end;
+end;
+
+procedure TSiblingProbeLoader.Unload(const AFactory: TPluginFactory);
+begin
+  if FUnloadCount <> nil then
+    Inc(FUnloadCount^);
+end;
+
+procedure THostTests.MountSource_SameNameFailure_S1_ActiveTailAndCascade_RollsBackFailedSibling;
+var
+  Host: THost;
+  LLoader: TSiblingProbeLoader;
+  LUnloadCalls, LFailedEvents: Integer;
+  LAliveA, LApplyCountA, LDisposeCountA: Integer;
+  LAliveB, LApplyCountB, LDisposeCountB: Integer;
+  LMarkerA, LMarkerB: Boolean;
+begin
+  LUnloadCalls := 0;
+  LFailedEvents := 0;
+  LAliveA := 0;
+  LApplyCountA := 0;
+  LDisposeCountA := 0;
+  LAliveB := 0;
+  LApplyCountB := 0;
+  LDisposeCountB := 0;
+  LMarkerA := False;
+  LMarkerB := False;
+  Host := THost.Create;
+  try
+    Host.Root.Events.On(EV_HOST_PLUGIN_FAILED,
+      procedure(const A: array of const)
+      begin
+        Inc(LFailedEvents);
+      end);
+    LLoader := TSiblingProbeLoader.Create(@LUnloadCalls);
+    Host.Use(LLoader);
+    Host.Mount(TGreeterPlugin.Create);
+
+    LLoader.Configure(@LAliveA, @LApplyCountA, @LDisposeCountA, @LMarkerA,
+      0, False, True);
+    Host.Mount('sib:dup');
+    Assert.AreEqual(fsActive, Host.PluginState('dup'));
+    Assert.AreEqual<Integer>(1, LApplyCountA);
+    Assert.AreEqual<Integer>(0, LDisposeCountA);
+    Assert.IsTrue(LMarkerA);
+    Assert.AreEqual<Integer>(1, LAliveA);
+
+    { S1: sibling B Apply succeeds (appending active tail fiber), then 3rd PluginName throws. }
+    LLoader.Configure(@LAliveB, @LApplyCountB, @LDisposeCountB, @LMarkerB,
+      3, False, True);
+    Host.Mount('sib:dup');
+    Assert.AreEqual(fsActive, Host.PluginState('dup'),
+      'healthy sibling A must stay fsActive after S1 failure');
+    Assert.AreEqual<Integer>(1, LApplyCountA);
+    Assert.AreEqual<Integer>(0, LDisposeCountA);
+    Assert.AreEqual<Integer>(1, LApplyCountB);
+    Assert.AreEqual<Integer>(1, LDisposeCountB);
+    Assert.IsFalse(LMarkerB, 'failed sibling B tail fiber must be disposed');
+    Assert.AreEqual<Integer>(0, LAliveB, 'failed sibling B must be released');
+    Assert.AreEqual<Integer>(1, LUnloadCalls, 'failed sibling B binding must roll back');
+    Assert.IsTrue(LFailedEvents >= 1, 'EV_HOST_PLUGIN_FAILED must fire for S1');
+
+    { S9: subsequent dependency cascade must hit sibling A directly (no ghost fiber B). }
+    Assert.IsTrue(Host.Unload('greeter'));
+    Assert.AreEqual<Integer>(1, LDisposeCountA);
+    Assert.AreEqual(fsPending, Host.PluginState('dup'));
+
+    Host.Mount(TGreeterPlugin.Create);
+    Assert.AreEqual(fsActive, Host.PluginState('dup'));
+    Assert.AreEqual<Integer>(2, LApplyCountA,
+      'sibling A must re-activate cleanly once without ghost double-mount');
+
+    Assert.IsTrue(Host.Unload('dup'));
+    Assert.AreEqual(fsDisposed, Host.PluginState('dup'));
+    Assert.AreEqual<Integer>(2, LDisposeCountA);
+    Assert.AreEqual<Integer>(2, LUnloadCalls);
+    Assert.AreEqual<Integer>(0, LAliveA);
+    Host.Shutdown;
+  finally
+    Host.Free;
+  end;
+end;
+
+procedure THostTests.MountSource_SameNameFailure_S3_PreAppendRaise_And_S6_PreExistingFailed;
+var
+  Host: THost;
+  LLoader: TSiblingProbeLoader;
+  LUnloadCalls, LFailedEvents: Integer;
+  LAliveA, LApplyCountA, LDisposeCountA: Integer;
+  LAliveB, LApplyCountB, LDisposeCountB: Integer;
+  LAliveX, LApplyCountX, LDisposeCountX: Integer;
+  LMarkerA, LMarkerB, LMarkerX: Boolean;
+begin
+  { Part 1 (S3): sibling A is fsActive; sibling B throws on 2nd PluginName before append. }
+  LUnloadCalls := 0;
+  LFailedEvents := 0;
+  LAliveA := 0;
+  LApplyCountA := 0;
+  LDisposeCountA := 0;
+  LAliveB := 0;
+  LApplyCountB := 0;
+  LDisposeCountB := 0;
+  LMarkerA := False;
+  LMarkerB := False;
+  Host := THost.Create;
+  try
+    Host.Root.Events.On(EV_HOST_PLUGIN_FAILED,
+      procedure(const A: array of const)
+      begin
+        Inc(LFailedEvents);
+      end);
+    LLoader := TSiblingProbeLoader.Create(@LUnloadCalls);
+    Host.Use(LLoader);
+
+    LLoader.Configure(@LAliveA, @LApplyCountA, @LDisposeCountA, @LMarkerA,
+      0, False, False);
+    Host.Mount('sib:dup');
+    Assert.AreEqual(fsActive, Host.PluginState('dup'));
+
+    LLoader.Configure(@LAliveB, @LApplyCountB, @LDisposeCountB, @LMarkerB,
+      2, False, False);
+    Host.Mount('sib:dup');
+    Assert.AreEqual(fsActive, Host.PluginState('dup'),
+      'healthy sibling A must stay fsActive after S3 pre-append failure');
+    Assert.AreEqual<Integer>(0, LDisposeCountA);
+    Assert.AreEqual<Integer>(0, LApplyCountB);
+    Assert.AreEqual<Integer>(0, LAliveB);
+    Assert.AreEqual<Integer>(1, LUnloadCalls, 'S3 failed sibling B binding must roll back');
+    Assert.IsTrue(LFailedEvents >= 1, 'EV_HOST_PLUGIN_FAILED must fire for S3');
+
+    Assert.IsTrue(Host.Unload('dup'));
+    Assert.AreEqual(fsDisposed, Host.PluginState('dup'));
+    Assert.AreEqual<Integer>(1, LDisposeCountA);
+    Assert.AreEqual<Integer>(2, LUnloadCalls);
+    Assert.AreEqual<Integer>(0, LAliveA);
+    Host.Shutdown;
+  finally
+    Host.Free;
+  end;
+
+  { Part 2 (S6): pre-existing fsFailed sibling X; sibling B throws in Apply and 3rd PluginName. }
+  LUnloadCalls := 0;
+  LAliveX := 0;
+  LApplyCountX := 0;
+  LDisposeCountX := 0;
+  LAliveB := 0;
+  LApplyCountB := 0;
+  LDisposeCountB := 0;
+  LMarkerX := False;
+  LMarkerB := False;
+  Host := THost.Create;
+  try
+    LLoader := TSiblingProbeLoader.Create(@LUnloadCalls);
+    Host.Use(LLoader);
+
+    LLoader.Configure(@LAliveX, @LApplyCountX, @LDisposeCountX, @LMarkerX,
+      0, True, False);
+    Host.Mount('sib:faildup');
+    Assert.AreEqual(fsFailed, Host.PluginState('faildup'));
+    Assert.AreEqual<Integer>(1, Integer(Length(Host.FailedPlugins)));
+    Assert.AreEqual<Integer>(0, LUnloadCalls);
+
+    LLoader.Configure(@LAliveB, @LApplyCountB, @LDisposeCountB, @LMarkerB,
+      3, True, False);
+    Host.Mount('sib:faildup');
+    Assert.AreEqual(fsFailed, Host.PluginState('faildup'));
+    Assert.AreEqual<Integer>(1, Integer(Length(Host.FailedPlugins)));
+    Assert.AreEqual('faildup', Host.FailedPlugins[0]);
+    Assert.AreEqual<Integer>(0, LAliveB);
+    Assert.AreEqual<Integer>(1, LUnloadCalls,
+      'S6 failed sibling B binding must roll back while preserving X until Unload');
+
+    Assert.IsTrue(Host.Unload('faildup'));
+    Assert.AreEqual(fsDisposed, Host.PluginState('faildup'));
+    Assert.AreEqual<Integer>(0, Integer(Length(Host.FailedPlugins)));
     Assert.AreEqual<Integer>(2, LUnloadCalls);
     Host.Shutdown;
   finally

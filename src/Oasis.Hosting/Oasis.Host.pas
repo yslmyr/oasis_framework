@@ -67,8 +67,8 @@ type
     function  IsPendingLocked(const AName: string): Boolean;
     procedure RecordFailure(const APluginName, AMessage: string; AInRoot: Boolean);
     function  DepsSatisfied(const APlugin: IPlugin): Boolean;
-    procedure DoActivate(const APlugin: IPlugin);
-    function  MountPluginInternal(const APlugin: IPlugin; out AEnteredRoot: Boolean;
+    procedure DoActivate(const APlugin: IPlugin; out AAppendedToRoot: Boolean);
+    function  MountPluginInternal(const APlugin: IPlugin; out AAppendedToRoot: Boolean;
       const AKnownName: string = ''): Boolean;
     procedure MountSourceInner(const ASource: string;
       out ARollback: TLoadedBinding; out ANeedRollback: Boolean);
@@ -520,9 +520,11 @@ begin
   Result := True;
 end;
 
-procedure THost.DoActivate(const APlugin: IPlugin);
+procedure THost.DoActivate(const APlugin: IPlugin; out AAppendedToRoot: Boolean);
 begin
+  AAppendedToRoot := False;
   FRoot.Plugin(APlugin);
+  AAppendedToRoot := True;
   if (FRoot.PluginState(APlugin.PluginName) <> fsDisposed) and
      not FMounted.Contains(APlugin) then
     FMounted.Add(APlugin);
@@ -533,7 +535,7 @@ var
   LSnap: TArray<IPlugin>;
   I, LIdx: Integer;
   LPlugin: IPlugin;
-  LReady: Boolean;
+  LReady, LAppended: Boolean;
   LName: string;
 begin
   { Snapshot under lock WITHOUT clearing FPending (fixes B-1): each instance
@@ -551,83 +553,93 @@ begin
 
   Inc(FActivateDepth);
   try
-    for I := 0 to High(LSnap) do
-    begin
-      if FShuttingDown then
-        Exit;
-      LPlugin := LSnap[I];
-      FPendingLock.Enter;
-      try
-        LIdx := FPending.IndexOf(LPlugin);
-      finally
-        FPendingLock.Leave;
-      end;
-      if LIdx < 0 then
-        Continue;
-      try
-        LReady := DepsSatisfied(LPlugin);
-      except
-        on E: Exception do
-        begin
-          FPendingLock.Enter;
-          try
-            FPending.Remove(LPlugin);
-          finally
-            FPendingLock.Leave;
-          end;
-          try
-            LName := LPlugin.PluginName;
-          except
-            LName := (LPlugin as TObject).ClassName;
-          end;
-          RecordFailure(LName, E.Message, False);
-          Continue;
-        end;
-      end;
-      if not LReady then
-        Continue;
-      FPendingLock.Enter;
-      try
+    try
+      for I := 0 to High(LSnap) do
+      begin
         if FShuttingDown then
-          LIdx := -2
-        else
-        begin
+          Exit;
+        LPlugin := LSnap[I];
+        FPendingLock.Enter;
+        try
           LIdx := FPending.IndexOf(LPlugin);
-          if LIdx >= 0 then
-            FPending.Delete(LIdx);
+        finally
+          FPendingLock.Leave;
         end;
-      finally
-        FPendingLock.Leave;
-      end;
-      if LIdx = -2 then
-        Exit;
-      if LIdx < 0 then
-        Continue;
-      try
-        DoActivate(LPlugin);
-      except
-        on E: Exception do
-        begin
-          try
-            LName := LPlugin.PluginName;
-          except
-            LName := (LPlugin as TObject).ClassName;
+        if LIdx < 0 then
+          Continue;
+        try
+          LReady := DepsSatisfied(LPlugin);
+        except
+          on E: Exception do
+          begin
+            FPendingLock.Enter;
+            try
+              FPending.Remove(LPlugin);
+            finally
+              FPendingLock.Leave;
+            end;
+            try
+              LName := LPlugin.PluginName;
+            except
+              LName := (LPlugin as TObject).ClassName;
+            end;
+            RecordFailure(LName, E.Message, False);
+            Continue;
           end;
-          RecordFailure(LName, E.Message, False);
         end;
+        if not LReady then
+          Continue;
+        FPendingLock.Enter;
+        try
+          if FShuttingDown then
+            LIdx := -2
+          else
+          begin
+            LIdx := FPending.IndexOf(LPlugin);
+            if LIdx >= 0 then
+              FPending.Delete(LIdx);
+          end;
+        finally
+          FPendingLock.Leave;
+        end;
+        if LIdx = -2 then
+          Exit;
+        if LIdx < 0 then
+          Continue;
+        try
+          DoActivate(LPlugin, LAppended);
+        except
+          on E: Exception do
+          begin
+            try
+              LName := LPlugin.PluginName;
+            except
+              LName := (LPlugin as TObject).ClassName;
+            end;
+            RecordFailure(LName, E.Message, False);
+          end;
+        end;
+      end;
+    finally
+      try
+        LPlugin := nil;
+      finally
+        LSnap := nil;
       end;
     end;
   finally
-    LPlugin := nil;
     Dec(FActivateDepth);
   end;
 end;
 
 procedure THost.RescanPending;
 begin
-  RescanPendingInner;
-  if FActivateDepth = 0 then
-    FlushDeferredUnloads;
+  try
+    RescanPendingInner;
+  finally
+    if FActivateDepth = 0 then
+      FlushDeferredUnloads;
+  end;
 end;
 
 procedure THost.OnServiceAdded(const AGUID: TGUID);
@@ -671,59 +683,65 @@ begin
   LSnap := TList<IPlugin>.Create;
   Inc(FActivateDepth);
   try
-    for I := 0 to FMounted.Count - 1 do
-      LSnap.Add(FMounted[I]);
-    for I := 0 to LSnap.Count - 1 do
-    begin
-      if FShuttingDown then
-        Exit;
-      LPlugin := LSnap[I];
-      LName := SafePluginName(LPlugin);
-      if LName = '' then
-        Continue;
-      LState := FRoot.PluginState(LName);
-      if LState = fsDisposed then
+    try
+      for I := 0 to FMounted.Count - 1 do
+        LSnap.Add(FMounted[I]);
+      for I := 0 to LSnap.Count - 1 do
       begin
-        FMounted.Remove(LPlugin);
-        Continue;
-      end;
-      if LState <> fsActive then
-        Continue;   { never requeue fsFailed or fsUnloading plugins }
-      LDeps := nil;
-      try
-        LDeps := LPlugin.Inject;
-      except
-        on E: Exception do
+        if FShuttingDown then
+          Exit;
+        LPlugin := LSnap[I];
+        LName := SafePluginName(LPlugin);
+        if LName = '' then
+          Continue;
+        LState := FRoot.PluginState(LName);
+        if LState = fsDisposed then
         begin
-          RecordFailure(LName, E.Message, False);
+          FMounted.Remove(LPlugin);
           Continue;
         end;
-      end;
-      for LGUID in LDeps do
-        if IsEqualGUID(LGUID, AGUID) then
-        begin
-          if FShuttingDown then
-            Exit;
-          { Provider vanished: deactivate the dependent (fiber unload -> its own
-            services unregister -> deeper cascade) and requeue it; it re-activates
-            when the dependency is registered again. }
-          if FRoot.Unload(LName) then
+        if LState <> fsActive then
+          Continue;   { never requeue fsFailed or fsUnloading plugins }
+        LDeps := nil;
+        try
+          LDeps := LPlugin.Inject;
+        except
+          on E: Exception do
           begin
-            FMounted.Remove(LPlugin);
-            FPendingLock.Enter;
-            try
-              if not FShuttingDown then
-                FPending.Add(LPlugin);
-            finally
-              FPendingLock.Leave;
-            end;
+            RecordFailure(LName, E.Message, False);
+            Continue;
           end;
-          Break;   { next dependent }
         end;
+        for LGUID in LDeps do
+          if IsEqualGUID(LGUID, AGUID) then
+          begin
+            if FShuttingDown then
+              Exit;
+            { Provider vanished: deactivate the dependent (fiber unload -> its own
+              services unregister -> deeper cascade) and requeue it; it re-activates
+              when the dependency is registered again. }
+            if FRoot.Unload(LName) then
+            begin
+              FMounted.Remove(LPlugin);
+              FPendingLock.Enter;
+              try
+                if not FShuttingDown then
+                  FPending.Add(LPlugin);
+              finally
+                FPendingLock.Leave;
+              end;
+            end;
+            Break;   { next dependent }
+          end;
+      end;
+    finally
+      try
+        LPlugin := nil;
+      finally
+        LSnap.Free;
+      end;
     end;
   finally
-    LPlugin := nil;
-    LSnap.Free;
     Dec(FActivateDepth);
   end;
 end;
@@ -732,9 +750,12 @@ procedure THost.CascadeServiceRemoved(const AGUID: TGUID);
 begin
   if FShuttingDown or (FMounted.Count = 0) then
     Exit;
-  CascadeServiceRemovedInner(AGUID);
-  if FActivateDepth = 0 then
-    FlushDeferredUnloads;
+  try
+    CascadeServiceRemovedInner(AGUID);
+  finally
+    if FActivateDepth = 0 then
+      FlushDeferredUnloads;
+  end;
 end;
 
 procedure THost.OnServiceRemoved(const AGUID: TGUID);
@@ -788,13 +809,13 @@ begin
   Result := True;
 end;
 
-function THost.MountPluginInternal(const APlugin: IPlugin; out AEnteredRoot: Boolean;
+function THost.MountPluginInternal(const APlugin: IPlugin; out AAppendedToRoot: Boolean;
   const AKnownName: string = ''): Boolean;
 var
   LName: string;
   LReady: Boolean;
 begin
-  AEnteredRoot := False;
+  AAppendedToRoot := False;
   if AKnownName <> '' then
     LName := AKnownName
   else
@@ -815,8 +836,7 @@ begin
   if LReady then
   begin
     try
-      AEnteredRoot := True;
-      DoActivate(APlugin);
+      DoActivate(APlugin, AAppendedToRoot);
     except
       on E: Exception do
       begin
@@ -839,14 +859,14 @@ end;
 
 procedure THost.Mount(APlugin: IPlugin);
 var
-  LEnteredRoot: Boolean;
+  LAppendedToRoot: Boolean;
 begin
   CheckOwnerThread;
   if FShuttingDown then
     raise EOasisError.Create('Host has been shut down');
   if APlugin = nil then
     raise EOasisError.Create('Plugin cannot be nil');
-  MountPluginInternal(APlugin, LEnteredRoot);
+  MountPluginInternal(APlugin, LAppendedToRoot);
 end;
 
 function THost.TryResolveAndReadPlugin(const ASource: string;
@@ -895,7 +915,7 @@ var
   LBinding, LB: TLoadedBinding;
   LFailedEntry: TFailedEntry;
   LPluginName, LErrMsg: string;
-  LEnteredRoot, LMountedOk, LCanRollback: Boolean;
+  LAppendedToRoot, LMountedOk, LCanRollback: Boolean;
   LPreExistingState: TFiberState;
   I, LPasses: Integer;
 begin
@@ -921,43 +941,38 @@ begin
   LPreExistingState := FRoot.PluginState(LPluginName);
   Inc(FActivateDepth);
   try
-    LMountedOk := MountPluginInternal(LPlugin, LEnteredRoot, LPluginName);
+    LMountedOk := MountPluginInternal(LPlugin, LAppendedToRoot, LPluginName);
   finally
     Dec(FActivateDepth);
   end;
   if not LMountedOk then
   begin
-    LCanRollback := not LEnteredRoot;
-    if LEnteredRoot then
+    if not LAppendedToRoot then
+      LCanRollback := True
+    else if LPreExistingState = fsDisposed then
     begin
-      if LPreExistingState = fsDisposed then
-      begin
-        { No pre-existing sibling in FRoot: drain all entries for LPluginName
-          and require fsDisposed before rolling back FLoaded/BPL (M-R2-1, BC-5(1)). }
-        LPasses := 0;
-        while (LPasses < CMaxUnloadPasses) and FRoot.Unload(LPluginName) do
-          Inc(LPasses);
-        FMounted.Remove(LPlugin);
-        LCanRollback := FRoot.PluginState(LPluginName) = fsDisposed;
-      end
-      else
-      begin
-        { Pre-existing same-name sibling exists in FRoot (L-3): never drain-unload
-          the sibling. If this failed mount appended a tail fsFailed entry (when
-          pre-existing state was not fsFailed), unload only that single tail entry;
-          roll back this binding only if that tail entry was removed and the sibling
-          is not fsUnloading (preserves Test #8 Case B gate). }
-        FMounted.Remove(LPlugin);
-        LCanRollback := False;
-        if (LPreExistingState <> fsFailed) and
-           (FRoot.PluginState(LPluginName) = fsFailed) and
-           FRoot.Unload(LPluginName) then
-          LCanRollback := FRoot.PluginState(LPluginName) <> fsUnloading;
-      end;
+      { No pre-existing sibling in FRoot: drain all entries for LPluginName
+        and require fsDisposed before rolling back FLoaded/BPL (M-R2-1, BC-5(1)). }
+      LPasses := 0;
+      while (LPasses < CMaxUnloadPasses) and FRoot.Unload(LPluginName) do
+        Inc(LPasses);
+      FMounted.Remove(LPlugin);
+      LCanRollback := FRoot.PluginState(LPluginName) = fsDisposed;
+    end
+    else
+    begin
+      { Pre-existing same-name sibling exists in FRoot (L-3, L-R2-1):
+        FRoot.Plugin succeeded so this failed mount's entry is at the tail of FRoot.
+        Unload strictly that single tail entry (TContext.Unload scans tail-to-head)
+        without touching the pre-existing sibling, and roll back this binding when
+        the remaining sibling is not fsUnloading (preserves Test #8 Case B gate). }
+      FMounted.Remove(LPlugin);
+      LCanRollback := FRoot.Unload(LPluginName) and
+        (FRoot.PluginState(LPluginName) <> fsUnloading);
     end;
     if LCanRollback then
     begin
-      if LEnteredRoot then
+      if LAppendedToRoot then
       begin
         { Transfer failure-record ownership from the now-disposed root fiber to
           the host so FailedPlugins retains the entry (M-R3-1). }
