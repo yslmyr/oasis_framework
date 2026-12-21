@@ -251,6 +251,12 @@ type
 
 implementation
 
+uses
+  System.Diagnostics;
+
+const
+  CThreadWaitTimeoutMs = 5000;
+
 { test impls }
 
 function TGreetServiceImpl.Greet(const AWho: string): string;
@@ -321,7 +327,7 @@ begin
   Guids := TOasisInjector.FieldGuids(InjectAttributeDerived);
   { 基类 1 个 + 派生类 1 个，都是 IGreetService 的 GUID }
   Assert.AreEqual<Integer>(2, Integer(Length(Guids)));
-  Assert.IsTrue(IsEqualGUID(Guids[0], IGreetService) or
+  Assert.IsTrue(IsEqualGUID(Guids[0], IGreetService) and
     IsEqualGUID(Guids[1], IGreetService));
 end;
 
@@ -603,7 +609,7 @@ end;
 
 procedure TDeclarationMergeTests.Inject_Merges_Manual_And_Field_Guids;
 var
-  P: MergePlugin;
+  P: IPlugin;
   Guids: TArray<TGUID>;
   I: Integer;
   LOther, LGreet: Boolean;
@@ -621,26 +627,26 @@ begin
     end;
     Assert.IsTrue(LOther and LGreet);
   finally
-    P.Free;
+    P := nil;
   end;
 end;
 
 procedure TDeclarationMergeTests.Inject_Result_Is_Cached_And_Stable;
 var
-  P: ManualOnlyPlugin;
+  P: IPlugin;
 begin
   P := ManualOnlyPlugin.Create;
   try
     { 两次调用返回同一缓存数组引用（动态数组指针比较） }
     Assert.IsTrue(Pointer(P.Inject) = Pointer(P.Inject));
   finally
-    P.Free;
+    P := nil;
   end;
 end;
 
 procedure TDeclarationMergeTests.Inject_Dedupes_Manual_And_Field_Same_Guid;
 var
-  P: DupPlugin;
+  P: IPlugin;
   Guids: TArray<TGUID>;
 begin
   P := DupPlugin.Create;
@@ -651,7 +657,7 @@ begin
     { 缓存语义不变：二次调用同一数组引用 }
     Assert.IsTrue(Pointer(Guids) = Pointer(P.Inject));
   finally
-    P.Free;
+    P := nil;
   end;
 end;
 
@@ -1091,7 +1097,9 @@ var
   EStarted, EResume: TEvent;
   Worker: TThread;
   MGet, WGet: IInterface;
-  Calls, I: Integer;
+  Calls: Integer;
+  LWatch: TStopwatch;
+  LTimedOut: Boolean;
 begin
   { Deterministic two-thread probe of the memoize race: the worker enters
     build #1 and parks; the main thread resolves (build #2) and memoizes;
@@ -1100,6 +1108,7 @@ begin
     manual-reset TEvents, FreeOnTerminate=False + explicit Free, join by
     polling Finished (no TThread.WaitFor), TThread.Sleep. }
   Calls := 0;
+  LTimedOut := False;
   EStarted := TEvent.Create(nil, True, False, '');
   EResume := TEvent.Create(nil, True, False, '');
   Worker := nil;
@@ -1112,7 +1121,7 @@ begin
         if TInterlocked.Increment(Calls) = 1 then
         begin
           EStarted.SetEvent;
-          EResume.WaitFor(5000);
+          EResume.WaitFor(CThreadWaitTimeoutMs);
         end;
         Result := TGreetServiceImpl.Create;
       end);
@@ -1122,27 +1131,50 @@ begin
         WGet := RObj.Get(IGreetService);
       end);
     Worker.FreeOnTerminate := False;
-    Worker.Start;
-    Assert.AreEqual(Ord(wrSignaled), Ord(EStarted.WaitFor(5000)),
+    try
+      Worker.Start;
+    except
+      Worker.Free;
+      Worker := nil;
+      raise;
+    end;
+    Assert.AreEqual(Ord(wrSignaled), Ord(EStarted.WaitFor(CThreadWaitTimeoutMs)),
       'worker never entered build #1');
     MGet := RObj.Get(IGreetService);   { build #2 on the main thread, memoizes }
     EResume.SetEvent;                  { build #1 resumes: its write must converge }
-    for I := 1 to 1000 do
-    begin
-      if Worker.Finished then
-        Break;
+    LWatch := TStopwatch.StartNew;
+    while (not Worker.Finished) and
+      (LWatch.ElapsedMilliseconds < CThreadWaitTimeoutMs) do
       TThread.Sleep(10);
-    end;
     Assert.IsTrue(Worker.Finished, 'worker Get did not finish');
     Assert.AreEqual(2, Calls);
     Assert.IsTrue(MGet = WGet, 'racing resolves must converge on the single memo');
     Assert.IsTrue(R.Has(IGreetService));
   finally
     EResume.SetEvent;
-    Worker.Free;
-    EStarted.Free;
-    EResume.Free;
+    if Worker <> nil then
+    begin
+      LWatch := TStopwatch.StartNew;
+      while (not Worker.Finished) and
+        (LWatch.ElapsedMilliseconds < CThreadWaitTimeoutMs) do
+        TThread.Sleep(10);
+    end;
+    if (Worker = nil) or Worker.Finished then
+    begin
+      Worker.Free;
+      EStarted.Free;
+      EResume.Free;
+    end
+    else
+    begin
+      { Skip Free on timeout so a stuck worker cannot deadlock or touch freed events. }
+      EStarted := nil;
+      EResume := nil;
+      LTimedOut := True;
+    end;
   end;
+  if LTimedOut then
+    Assert.Fail('Racing_Resolve worker timed out after 5000ms');
 end;
 
 { TTransientTests }

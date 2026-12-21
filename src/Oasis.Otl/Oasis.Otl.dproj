@@ -69,6 +69,16 @@
         <DCCReference Include="$(OTL)\OtlTaskControl.pas"/>
         <DCCReference Include="$(OTL)\OtlDataManager.pas"/>
         <DCCReference Include="$(OTL)\OtlEventMonitor.pas"/>
+        <DCCReference Include="$(OTL)\OtlComm.pas"/>
+        <DCCReference Include="$(OTL)\OtlCommon.Utils.pas"/>
+        <DCCReference Include="$(OTL)\OtlContainerObserver.pas"/>
+        <DCCReference Include="$(OTL)\OtlContainers.pas"/>
+        <DCCReference Include="$(OTL)\OtlHooks.pas"/>
+        <DCCReference Include="$(OTL)\OtlThreadPool.pas"/>
+        <DCCReference Include="$(OTL)\src\DetailedRTTI.pas"/>
+        <DCCReference Include="$(OTL)\src\DSiWin32.pas"/>
+        <DCCReference Include="$(OTL)\src\GpStringHash.pas"/>
+        <DCCReference Include="$(OTL)\src\GpStuff.pas"/>
         <DCCReference Include="$(OTL)\src\GpLists.pas"/>
         <BuildConfiguration Include="Base">
             <Key>Base</Key>

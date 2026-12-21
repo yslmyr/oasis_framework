@@ -5,6 +5,7 @@
 
 {$ALIGN 8}
 {$RUNONLY}
+{$IMPLICITBUILD OFF}
 
 requires
   rtl,

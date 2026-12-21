@@ -91,6 +91,34 @@ type
 
 implementation
 
+uses
+  System.Diagnostics;
+
+const
+  CThreadWaitTimeoutMs = 5000;
+
+procedure JoinAndFreeThread(var AThread: TThread; const ALabel: string;
+  ATimeoutMs: Int64 = CThreadWaitTimeoutMs);
+var
+  LWatch: TStopwatch;
+begin
+  LWatch := TStopwatch.StartNew;
+  while (not AThread.Finished) and (LWatch.ElapsedMilliseconds < ATimeoutMs) do
+    TThread.Sleep(5);
+  if AThread.Finished then
+  begin
+    AThread.WaitFor;
+    AThread.Free;
+    AThread := nil;
+  end
+  else
+  begin
+    { Skip WaitFor/Free on timeout so a hung thread cannot deadlock the runner. }
+    AThread := nil;
+    Assert.Fail(ALabel + ' timed out after ' + IntToStr(ATimeoutMs) + 'ms');
+  end;
+end;
+
 type
   TCountingContext = class(TContext)
   public
@@ -465,26 +493,30 @@ var
 begin
   LRaised := False;
   Ctx := TContext.Create('root');
-  LThread := TThread.CreateAnonymousThread(
-    procedure
-    begin
-      try
-        Ctx.Plugin('offthread', procedure(C: IContext) begin end);
-      except
-        on E: EOasisError do
-          LRaised := True;
-      end;
-    end);
-  LThread.FreeOnTerminate := False;
   try
-    LThread.Start;
-    while not LThread.Finished do
-      TThread.Sleep(5);
+    LThread := TThread.CreateAnonymousThread(
+      procedure
+      begin
+        try
+          Ctx.Plugin('offthread', procedure(C: IContext) begin end);
+        except
+          on E: EOasisError do
+            LRaised := True;
+        end;
+      end);
+    LThread.FreeOnTerminate := False;
+    try
+      LThread.Start;
+    except
+      LThread.Free;
+      LThread := nil;
+      raise;
+    end;
+    JoinAndFreeThread(LThread, 'Cross_Thread_Lifecycle_Call_Raises');
+    Assert.IsTrue(LRaised);
   finally
-    LThread.Free;
+    Ctx.Dispose;
   end;
-  Assert.IsTrue(LRaised);
-  Ctx.Dispose;
 end;
 
 type
@@ -563,11 +595,13 @@ begin
   LThread.FreeOnTerminate := False;
   try
     LThread.Start;
-    while not LThread.Finished do
-      TThread.Sleep(5);
-  finally
+  except
     LThread.Free;
+    LThread := nil;
+    raise;
   end;
+  JoinAndFreeThread(LThread,
+    'Cross_Thread_Final_Release_Of_Undisposed_Context_No_Raise_Or_Leak');
 
   Assert.AreEqual('', LWorkerErr);
   Assert.AreEqual(1, LRootCount);
@@ -628,48 +662,54 @@ begin
   LFgCount := 0;
   LBgCount := 0;
   Ctx := TContext.Create('root');
-  Ctx.Plugin('p',
-    procedure(C: IContext)
-    var
-      LThread: TThread;
-    begin
-      C.Services.Register(ICounter, TCounterImpl.Create(1));
-      C.Events.On('fg', procedure(const A: array of const) begin Inc(LFgCount); end);
-      LThread := TThread.CreateAnonymousThread(
-        procedure
-        begin
-          C.Services.Register(IExtraSvc, TExtraSvcImpl.Create);
-          C.Events.On('bg', procedure(const A: array of const) begin Inc(LBgCount); end);
-        end);
-      LThread.FreeOnTerminate := False;
-      try
-        LThread.Start;
-        while not LThread.Finished do
-          TThread.Sleep(5);
-      finally
-        LThread.Free;
-      end;
-    end);
+  try
+    Ctx.Plugin('p',
+      procedure(C: IContext)
+      var
+        LThread: TThread;
+      begin
+        C.Services.Register(ICounter, TCounterImpl.Create(1));
+        C.Events.On('fg', procedure(const A: array of const) begin Inc(LFgCount); end);
+        LThread := TThread.CreateAnonymousThread(
+          procedure
+          begin
+            C.Services.Register(IExtraSvc, TExtraSvcImpl.Create);
+            C.Events.On('bg', procedure(const A: array of const) begin Inc(LBgCount); end);
+          end);
+        LThread.FreeOnTerminate := False;
+        try
+          LThread.Start;
+        except
+          LThread.Free;
+          LThread := nil;
+          raise;
+        end;
+        JoinAndFreeThread(LThread,
+          'Off_Thread_Service_And_Event_Registrations_During_Apply_Do_Not_Attach_To_Plugin_Fiber');
+      end);
 
-  Assert.IsTrue(Ctx.Services.Has(ICounter));
-  Assert.IsTrue(Ctx.Services.Has(IExtraSvc));
-  Assert.IsTrue(Ctx.Unload('p'));
+    Assert.IsTrue(Ctx.Services.Has(ICounter));
+    Assert.IsTrue(Ctx.Services.Has(IExtraSvc));
+    Assert.IsTrue(Ctx.Unload('p'));
 
-  { Foreground fiber-owned registrations vanished on Unload('p') }
-  Assert.IsFalse(Ctx.Services.Has(ICounter));
-  Ctx.Events.Emit('fg', []);
-  Assert.AreEqual(0, LFgCount);
+    { Foreground fiber-owned registrations vanished on Unload('p') }
+    Assert.IsFalse(Ctx.Services.Has(ICounter));
+    Ctx.Events.Emit('fg', []);
+    Assert.AreEqual(0, LFgCount);
 
-  { Background registrations stayed attached to context scope, not 'p' fiber }
-  Assert.IsTrue(Ctx.Services.Has(IExtraSvc));
-  Ctx.Events.Emit('bg', []);
-  Assert.AreEqual(1, LBgCount);
+    { Background registrations stayed attached to context scope, not 'p' fiber }
+    Assert.IsTrue(Ctx.Services.Has(IExtraSvc));
+    Ctx.Events.Emit('bg', []);
+    Assert.AreEqual(1, LBgCount);
 
-  { Still cleaned up when context itself disposes }
-  Ctx.Dispose;
-  Assert.IsFalse(Ctx.Services.Has(IExtraSvc));
-  Ctx.Events.Emit('bg', []);
-  Assert.AreEqual(1, LBgCount);
+    { Still cleaned up when context itself disposes }
+    Ctx.Dispose;
+    Assert.IsFalse(Ctx.Services.Has(IExtraSvc));
+    Ctx.Events.Emit('bg', []);
+    Assert.AreEqual(1, LBgCount);
+  finally
+    Ctx.Dispose;
+  end;
 end;
 
 { TCountingContext }

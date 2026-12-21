@@ -63,45 +63,62 @@ begin
   Writeln('  [consumer] ', FGreeter.Greet('Oasis'));
 end;
 
+procedure RunDemo;
 var
   Host: THost;
   List: TInterfaceResolverList;
-  Bridge: TMormotServicesPlugin;
+  Bridge: IPlugin;
   Ctx: IContext;
   Inj: TInterfaceResolverInjected;
   G: IGreeter;
 begin
-  ReportMemoryLeaksOnShutdown := True;
   Writeln('--- forward: mORMot container -> Oasis [Inject] consumer ---');
-  Host := THost.Create;
+  List := TInterfaceResolverList.Create;
   try
-    List := TInterfaceResolverList.Create;
     List.Add(TypeInfo(IGreeter), TGreeterImpl.Create);
-    Bridge := TMormotServicesPlugin.Create(List, [TypeInfo(IGreeter)], {OwnsResolver=}True);
-    Host.Mount(Bridge);
-    Host.Mount(TConsumerPlugin.Create);
-    Host.Start;
-    Writeln('  unload bridge -> consumer cascades:');
-    Host.Root.Unload('mormot-services');
-    Writeln('  pending consumers: ', Length(Host.PendingPlugins));
-    Host.Shutdown;
+    Host := THost.Create;
+    try
+      { OwnsResolver=False so List lifetime stays strictly scoped after Host.Free }
+      Bridge := TMormotServicesPlugin.Create(List, [TypeInfo(IGreeter)], {OwnsResolver=}False);
+      Host.Mount(Bridge);
+      Bridge := nil;
+      Host.Mount(TConsumerPlugin.Create);
+      Host.Start;
+      Writeln('  unload bridge -> consumer cascades:');
+      Host.Root.Unload('mormot-services');
+      Writeln('  pending consumers: ', Length(Host.PendingPlugins));
+      Host.Shutdown;
+    finally
+      Bridge := nil;
+      Host.Free;
+    end;
   finally
-    Host.Free;
+    List.Free;
   end;
 
   Writeln('--- reverse: Oasis registry -> mORMot resolver ---');
   Ctx := TContext.Create('demo');
-  Ctx.Services.Register(IGreeter, TGreeterImpl.Create);
-  Inj := TInterfaceResolverInjected.Create;
   try
-    Inj.InjectResolver([TOasisResolver.Create(Ctx.Services)], True);
-    if Inj.Resolve(TypeInfo(IGreeter), G) then
-      Writeln('  [mormot] ', G.Greet('via resolver'))
-    else
-      Writeln('  [mormot] resolve FAILED');
+    Ctx.Services.Register(IGreeter, TGreeterImpl.Create);
+    Inj := TInterfaceResolverInjected.Create;
+    try
+      Inj.InjectResolver([TOasisResolver.Create(Ctx.Services)], True);
+      if Inj.Resolve(TypeInfo(IGreeter), G) then
+        Writeln('  [mormot] ', G.Greet('via resolver'))
+      else
+        Writeln('  [mormot] resolve FAILED');
+    finally
+      G := nil;
+      Inj.Free;
+    end;
   finally
-    Inj.Free;
+    Ctx.Dispose;
+    Ctx := nil;
   end;
-  Ctx.Dispose;
+end;
+
+begin
+  ReportMemoryLeaksOnShutdown := True;
+  RunDemo;
   Writeln('Done.');
 end.

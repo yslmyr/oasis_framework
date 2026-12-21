@@ -5,6 +5,7 @@
 
 {$ALIGN 8}
 {$RUNONLY}
+{$IMPLICITBUILD OFF}
 
 requires
   rtl,
@@ -20,6 +21,16 @@ contains
   OtlTaskControl,
   OtlDataManager,
   OtlEventMonitor,
+  OtlComm,
+  OtlCommon.Utils,
+  OtlContainerObserver,
+  OtlContainers,
+  OtlHooks,
+  OtlThreadPool,
+  DetailedRTTI,
+  DSiWin32,
+  GpStringHash,
+  GpStuff,
   GpLists;
 
 end.

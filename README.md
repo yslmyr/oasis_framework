@@ -179,7 +179,9 @@ dcclinux64 -B -NSSystem;Posix ^
   -U"<repo>/src/Oasis.Core" -U"<repo>/src/Oasis.Hosting" ^
   -U"<repo>/src/Oasis.Bpl" -U"<repo>/src/Oasis.UI" ^
   -U"<repo>/src/Oasis.Mormot" -U"<mormot2>/src/core" ^
-  -NU"<tmp>" -N0"<tmp>" src/<UnitFolder>/<Unit>.pas
+  -NU"<tmp>" src/<UnitFolder>/<Unit>.pas
+# Note: use -NU for DCU output (avoid the redundant -N0 alias, digit zero);
+# -NO (letter O, used on Win64 in build.cmd) sets the .obj output directory and is distinct from -N0.
 ```
 
 **Phase 2 (async, needs OmniThreadLibrary)** — add OTL to the search path and the
@@ -206,8 +208,8 @@ dcc32 -B -NSWinapi;System;System.Win;Vcl;System.Classes \
   -U"<repo>/src/Oasis.Core" -LE"<repo>/bin" -LN"<repo>/bin" \
   src/Oasis.Core/Oasis.Core.dpk
 # ... likewise Oasis.Hosting.dpk, Oasis.Otl.dpk, Oasis.Bpl.dpk, and Oasis.UI.dpk
-# (or just run build.cmd; note Oasis.Otl.dpk emits 10 known third-party W1033
-#  implicit-import warnings for OmniThreadLibrary units)
+# (or just run build.cmd; Oasis.Otl.dpk explicitly lists its OTL units and
+#  builds with {$IMPLICITBUILD OFF} and 0 W1033 warnings)
 
 # sample BPL — from samples/BplPlugin/ (requires Oasis.Core + Oasis.Bpl)
 dcc32 -B -NSWinapi;System;System.Win;Vcl;System.Classes \
@@ -297,6 +299,27 @@ end;
 `Has` became a pure existence check (never triggers a factory build); the
 interface GUID changed — **BPL plugins compiled against older Oasis.Core
 must be recompiled** (run `build.cmd`, it rebuilds everything).
+
+## Upgrade changelog (mORMot2-style audit hardening, `BC-1`–`BC-5`)
+
+The following observable behavior changes and stricter contracts were introduced
+during the audit-hardening waves:
+
+- **`BC-1` — `THost.ShutdownInternal` (`Oasis.Host.pas`)**: Commits `LWasStarted := FStarted; FStarted := False; FShuttingDown := True; FDeferredRescan := False; FDeferredRemoved.Clear;` under `FPendingLock` **before** broadcasting `EV_HOST_STOPPING`, and wraps teardown in `try..finally` so `UnregisterHost`, callback unbinding, `FRoot.Dispose`, table cleanup, and `FlushDeferredUnloads` (when `FActivateDepth = 0`) always run. Calling `Mount`/`Start` inside an `EV_HOST_STOPPING` listener now raises `EOasisError('Host has been shut down')`. `EOasisDisposeError` remains swallowed by default, the `procedure Shutdown;` signature is unchanged, and with `ACheckThread = True` an exception from `EV_HOST_STOPPING` still propagates without skipping teardown.
+- **`BC-2` — `TAsyncEventBus.BubbleAsync` (`Oasis.OtlEvents.pas`)**: Keeps `IAsyncEventBus` GUID/vtable and `Create(AOwner, AParent)` unchanged, records `FAsyncParent: IAsyncEventBus`, and adds class property `BubbleAsync: Boolean` (default `False`). With default `False`, existing behavior is unchanged; only when set to `True` do `Parallel`/`SerialAsync` bubble to the parent bus and aggregate counts and `EOasisEventError` (even when the child bus has `LArr = nil`).
+- **`BC-3` — `TOasisRWSpinLock` writer-preferring contract (`Oasis.Spin.pas`)**: Keeps the 4-byte `FState: Integer` layout unchanged (ABI-safe) and switches to writer-preferring semantics (bit 0 = writer active/waiting gate, bits 1.. = reader count × 2; `EnterWrite` acquires bit 0 to block new readers before waiting for `FState = 1`; TTAS with progressive backoff; `inline` fast paths with `System.SyncObjs` in `interface uses`, 0 `H2445`). **Hard contract:** same-thread nested `EnterRead` is strictly forbidden.
+- **`BC-4` — Silent errors / inconsistencies converted to explicit errors or unified semantics**:
+  - **`BC-4(1)`**: `TServiceRegistry.Register(AGUID, nil)` (`Oasis.Services.pas`) now raises `EOasisError`.
+  - **`BC-4(2)`**: `TJsonConfigPlugin.Apply` / `LoadSection` (`Oasis.Config.pas`) now raises `EOasisConfigError` when an entry under `plugins` is not a JSON object.
+  - **`BC-4(3)`**: `TMormotServicesPlugin.Apply` and `TOasisResolver.TryResolve` / `Implements` (`Oasis.Mormot.pas`) jointly validate `AInfo <> nil`, `rkInterface`, `ifHasGuid in IntfFlags`, `InterfaceGuid <> nil`, and `not IsNullGuid(InterfaceGuid^)` (plus `LInst <> nil` in `TryResolve`); `Apply` raises `EOasisError`, `TryResolve`/`Implements` return `False`, and `IInterface` (`{00000000-0000-0000-C000-000000000046}`) continues to pass.
+  - **`BC-4(4)`**: `TConfigImpl.SetValue` (`Oasis.Config.pas`) unifies per-plugin config key dictionaries on `TIStringComparer.Ordinal` (**case-insensitive**, consistent with plugin-name maps `FDisabled`/`FValues`; e.g. `"Port"` overwrites `"port"`).
+- **`BC-5` — Additional observable behavior changes**:
+  - **`BC-5(1)`**: `THost.Mount(APlugin)`: when `DepsSatisfied` raises, records `FailedPlugins` and emits `EV_HOST_PLUGIN_FAILED` instead of letting the exception escape raw. `Mount(ASource)` rolls back `FLoaded` and unloads the BPL only when the plugin never entered `FRoot` or bounded `FRoot.Unload(LPluginName)` reaches `FRoot.PluginState(LPluginName) = fsDisposed` (demoting the `FFailed` entry to `InRoot := False` under `FPendingLock` before rollback so `FailedPlugins` retains the name until `Unload` or remount; if `fsDisposed` is not reached, keeps the binding and does not unload).
+  - **`BC-5(2)`**: `THost.Unload`: when called during `Apply` (`FActivateDepth > 0`), `Loader.Unload` is deferred until the outermost `Mount`/`RescanPending` returns (the BPL remains loaded when `Unload` returns).
+  - **`BC-5(3)`**: `TEventBus.Bail`: non-`EOasisEventError` exceptions raised by the parent bus are now aggregated into `LErrors` (no longer aborting or escaping aggregation), consistent with `Emit`/`EmitValue`/`Waterfall` (synced in `tests/Oasis.Parity.Tests.pas`).
+  - **`BC-5(4)`**: `FindZeroArgCtor` (`Oasis.Loader.pas`): accepts only `mvPublic`/`mvPublished`, and no longer falls back to a base-class parameterless constructor when a derived class declares only parameterized `Create` constructors (returns `nil`).
+  - **`BC-5(5)`**: `TInProcPluginLoader.Register`: empty or whitespace-only `AName` raises `EOasisLoaderError`.
+  - **`BC-5(6)`**: `THostReconcileDispatcher.PumpMainThread`: a single host's `Reconcile` exception no longer starves subsequent hosts; exceptions are collected and raised at the end of the loop as an aggregated `EOasisError`.
 
 ## Lifetime & thread-model note
 

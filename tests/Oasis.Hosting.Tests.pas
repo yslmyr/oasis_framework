@@ -147,7 +147,32 @@ type
 implementation
 
 uses
-  System.Rtti;
+  System.Rtti, System.Diagnostics;
+
+const
+  CThreadWaitTimeoutMs = 5000;
+
+procedure JoinAndFreeThread(var AThread: TThread; const ALabel: string;
+  ATimeoutMs: Int64 = CThreadWaitTimeoutMs);
+var
+  LWatch: TStopwatch;
+begin
+  LWatch := TStopwatch.StartNew;
+  while (not AThread.Finished) and (LWatch.ElapsedMilliseconds < ATimeoutMs) do
+    TThread.Sleep(5);
+  if AThread.Finished then
+  begin
+    AThread.WaitFor;
+    AThread.Free;
+    AThread := nil;
+  end
+  else
+  begin
+    { Skip WaitFor/Free on timeout so a hung thread cannot deadlock the runner. }
+    AThread := nil;
+    Assert.Fail(ALabel + ' timed out after ' + IntToStr(ATimeoutMs) + 'ms');
+  end;
+end;
 
 type
   TFlakyTogglePlugin = class(TOasisPlugin)
@@ -691,11 +716,12 @@ begin
     LThread.FreeOnTerminate := False;
     try
       LThread.Start;
-      while not LThread.Finished do
-        TThread.Sleep(5);
-    finally
+    except
       LThread.Free;
+      LThread := nil;
+      raise;
     end;
+    JoinAndFreeThread(LThread, 'Host_Cross_Thread_Mount_Raises');
     Assert.IsTrue(LRaised);
   finally
     Host.Free;
@@ -868,11 +894,13 @@ begin
   LThread.FreeOnTerminate := False;
   try
     LThread.Start;
-    while not LThread.Finished do
-      TThread.Sleep(5);
-  finally
+  except
     LThread.Free;
+    LThread := nil;
+    raise;
   end;
+  JoinAndFreeThread(LThread,
+    'Cross_Thread_Final_Release_Of_Host_No_Raise_Or_Leak');
 
   Assert.AreEqual('', LWorkerErr);
   Assert.AreEqual(1, LRootCount);
@@ -959,11 +987,12 @@ begin
     LThread.FreeOnTerminate := False;
     try
       LThread.Start;
-      while not LThread.Finished do
-        TThread.Sleep(5);
-    finally
+    except
       LThread.Free;
+      LThread := nil;
+      raise;
     end;
+    JoinAndFreeThread(LThread, 'Host_Cross_Thread_Inspection_Raises');
     Assert.IsTrue(LRaisedPending);
     Assert.IsTrue(LRaisedFailed);
     Assert.IsTrue(LRaisedState);
@@ -1079,11 +1108,12 @@ begin
       LThread.FreeOnTerminate := False;
       try
         LThread.Start;
-        while not LThread.Finished do
-          TThread.Sleep(5);
-      finally
+      except
         LThread.Free;
+        LThread := nil;
+        raise;
       end;
+      JoinAndFreeThread(LThread, 'Off_Thread_Service_Changes_Before_Start_Register');
 
       Assert.AreEqual('', LBgErr);
       Assert.IsTrue(Host.Root.Services.Has(IGreeter));
@@ -1110,11 +1140,12 @@ begin
       LThread.FreeOnTerminate := False;
       try
         LThread.Start;
-        while not LThread.Finished do
-          TThread.Sleep(5);
-      finally
+      except
         LThread.Free;
+        LThread := nil;
+        raise;
       end;
+      JoinAndFreeThread(LThread, 'Off_Thread_Service_Changes_Before_Start_Unregister');
 
       Assert.AreEqual('', LBgErr);
       Assert.IsTrue(LUnregOk);
@@ -1187,11 +1218,12 @@ begin
       LThread.FreeOnTerminate := False;
       try
         LThread.Start;
-        while not LThread.Finished do
-          TThread.Sleep(5);
-      finally
+      except
         LThread.Free;
+        LThread := nil;
+        raise;
       end;
+      JoinAndFreeThread(LThread, 'Off_Thread_Service_Changes_Post_Start_Register');
       Assert.AreEqual('', LBgErr);
       CheckSynchronize;
       Assert.AreEqual(fsActive, Host.PluginState('consumer'));
@@ -1215,11 +1247,12 @@ begin
       LThread.FreeOnTerminate := False;
       try
         LThread.Start;
-        while not LThread.Finished do
-          TThread.Sleep(5);
-      finally
+      except
         LThread.Free;
+        LThread := nil;
+        raise;
       end;
+      JoinAndFreeThread(LThread, 'Off_Thread_Service_Changes_Post_Start_Unregister');
       Assert.AreEqual('', LBgErr);
       Assert.IsTrue(LUnregOk);
       CheckSynchronize;
@@ -1243,11 +1276,12 @@ begin
       LThread.FreeOnTerminate := False;
       try
         LThread.Start;
-        while not LThread.Finished do
-          TThread.Sleep(5);
-      finally
+      except
         LThread.Free;
+        LThread := nil;
+        raise;
       end;
+      JoinAndFreeThread(LThread, 'Off_Thread_Service_Changes_Reconcile_Register');
       Assert.AreEqual('', LBgErr);
       Host.Reconcile;
       Assert.AreEqual(fsActive, Host.PluginState('consumer'));

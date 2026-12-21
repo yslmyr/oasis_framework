@@ -40,6 +40,7 @@ type
     FToolbar: TPanel;
     FViews: TList<TViewEntry>;
     FMounted: TList<string>;
+    FDestroying: Boolean;
     FSelfTestFailed: Boolean;
     procedure BuildUi;
     procedure LogLine(const AMsg: string);
@@ -152,7 +153,12 @@ end;
 
 destructor TSuiteMainForm.Destroy;
 begin
-  FHost.Free;
+  FDestroying := True;
+  if FHost <> nil then
+  begin
+    FHost.Shutdown;
+    FreeAndNil(FHost);
+  end;
   FViews.Free;
   FMounted.Free;
   inherited Destroy;
@@ -387,11 +393,13 @@ begin
   for I := FViews.Count - 1 downto 0 do
     if FViews[I].View = AView then
     begin
-      LogLine('view removed: ' + AView.Caption);
+      if not FDestroying then
+        LogLine('view removed: ' + AView.Caption);
       FViews[I].Sheet.Free;
       FViews.Delete(I);
     end;
-  RefreshList;
+  if not FDestroying then
+    RefreshList;
 end;
 
 procedure TSuiteMainForm.ShowStatusMsg(const AMsg: string);
@@ -418,14 +426,38 @@ var
       FSelfTestFailed := True;
   end;
 
-  function Dash: ISuiteDashboardState;
+  { Short-frame helpers keep BPL-backed interface temps out of RunSelfTest's
+    stack frame so UnloadPackage never races a live interface local. }
+  function DashClockText: string;
+  var
+    LDash: ISuiteDashboardState;
   begin
-    Result := FHost.Root.Services.Get(ISuiteDashboardState) as ISuiteDashboardState;
+    LDash := FHost.Root.Services.Get(ISuiteDashboardState) as ISuiteDashboardState;
+    Result := LDash.ClockText;
+  end;
+
+  function DashPrefixText: string;
+  var
+    LDash: ISuiteDashboardState;
+  begin
+    LDash := FHost.Root.Services.Get(ISuiteDashboardState) as ISuiteDashboardState;
+    Result := LDash.PrefixText;
+  end;
+
+  function OrderTicket: string;
+  var
+    LOrders: ISuiteOrders;
+  begin
+    LOrders := TOasisDI.Need<ISuiteOrders>(FHost.Root.Services);
+    Result := LOrders.Ticket;
   end;
 
   procedure SetSettingsPrefix(const APrefix: string);
+  var
+    LSettings: ISuiteSettings;
   begin
-    (FHost.Root.Services.Get(ISuiteSettings) as ISuiteSettings).SetPrefix(APrefix);
+    LSettings := FHost.Root.Services.Get(ISuiteSettings) as ISuiteSettings;
+    LSettings.SetPrefix(APrefix);
   end;
 
   function InstantiateAndReadName(const AFactory: TPluginFactory): string;
@@ -466,18 +498,18 @@ begin
 
     { 5: cross-BPL [Inject] - dashboard renders from the injected services }
     Check(5, 'dashboard injected deps (clock text carries settings prefix)',
-      Dash.ClockText.Contains('ACME'));
+      DashClockText.Contains('ACME'));
 
     { 6: lazy clock factory actually ticks (TTimer resolving per tick) }
-    LT1 := Dash.ClockText;
+    LT1 := DashClockText;
     Pump(1300);
-    LT2 := Dash.ClockText;
+    LT2 := DashClockText;
     Check(6, 'clock ticks (lazy factory resolved per display refresh)',
       (LT1 <> '') and (LT2 <> LT1));
 
     { 7: transient service - two resolves, two distinct instances }
-    LT1 := TOasisDI.Need<ISuiteOrders>(FHost.Root.Services).Ticket;
-    LT2 := TOasisDI.Need<ISuiteOrders>(FHost.Root.Services).Ticket;
+    LT1 := OrderTicket;
+    LT2 := OrderTicket;
     Check(7, 'transient ISuiteOrders: new instance per resolve',
       (LT1 <> LT2) and LT1.Contains('ACME-') and LT2.Contains('ACME-'));
 
@@ -485,7 +517,7 @@ begin
     SetSettingsPrefix('ZONE');
     Pump(300);
     Check(8, 'settings change event updates dashboard prefix live',
-      Dash.PrefixText.Contains('ZONE'));
+      DashPrefixText.Contains('ZONE'));
 
     { 9: unload the service module via Host -> fiber + BPL unload + cascade:
       tabs vanish, UI pending, BPL unmapped, factory unregistered, Inject cache cleared }
@@ -504,7 +536,7 @@ begin
     Pump(600);
     Check(11, 'healed: no pending, 2 tabs again, fresh prefix default',
       (Length(FHost.PendingPlugins) = 0) and (FViews.Count = 2) and (FPages.PageCount = 2)
-      and Dash.ClockText.Contains('ACME'));
+      and DashClockText.Contains('ACME'));
 
     { 12: verify TBplPluginLoader.Unload detaches TBplFactorySlot before UnloadPackage }
     FHost.Unload('suite-core');

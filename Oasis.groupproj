@@ -9,6 +9,9 @@
         <Projects Include="src\Oasis.Hosting\Oasis.Hosting.dproj">
             <Dependencies>src\Oasis.Core\Oasis.Core.dproj</Dependencies>
         </Projects>
+        <Projects Include="src\Oasis.Otl\Oasis.Otl.dproj">
+            <Dependencies>src\Oasis.Core\Oasis.Core.dproj</Dependencies>
+        </Projects>
         <Projects Include="src\Oasis.Bpl\Oasis.Bpl.dproj">
             <Dependencies>src\Oasis.Core\Oasis.Core.dproj;src\Oasis.Hosting\Oasis.Hosting.dproj</Dependencies>
         </Projects>
@@ -44,6 +47,15 @@
     <Target Name="Oasis_Hosting:Make" DependsOnTargets="Oasis_Core:Make">
         <MSBuild Projects="src\Oasis.Hosting\Oasis.Hosting.dproj" Targets="Make"/>
     </Target>
+    <Target Name="Oasis_Otl" DependsOnTargets="Oasis_Core">
+        <MSBuild Projects="src\Oasis.Otl\Oasis.Otl.dproj"/>
+    </Target>
+    <Target Name="Oasis_Otl:Clean">
+        <MSBuild Projects="src\Oasis.Otl\Oasis.Otl.dproj" Targets="Clean"/>
+    </Target>
+    <Target Name="Oasis_Otl:Make" DependsOnTargets="Oasis_Core:Make">
+        <MSBuild Projects="src\Oasis.Otl\Oasis.Otl.dproj" Targets="Make"/>
+    </Target>
     <Target Name="Oasis_Bpl" DependsOnTargets="Oasis_Core;Oasis_Hosting">
         <MSBuild Projects="src\Oasis.Bpl\Oasis.Bpl.dproj"/>
     </Target>
@@ -72,13 +84,13 @@
         <MSBuild Projects="tests\Oasis.Tests.dproj" Targets="Make"/>
     </Target>
     <Target Name="Build">
-        <CallTarget Targets="Oasis_Core;Oasis_Hosting;Oasis_Bpl;Oasis_UI;Oasis_Tests"/>
+        <CallTarget Targets="Oasis_Core;Oasis_Hosting;Oasis_Otl;Oasis_Bpl;Oasis_UI;Oasis_Tests"/>
     </Target>
     <Target Name="Clean">
-        <CallTarget Targets="Oasis_Core:Clean;Oasis_Hosting:Clean;Oasis_Bpl:Clean;Oasis_UI:Clean;Oasis_Tests:Clean"/>
+        <CallTarget Targets="Oasis_Core:Clean;Oasis_Hosting:Clean;Oasis_Otl:Clean;Oasis_Bpl:Clean;Oasis_UI:Clean;Oasis_Tests:Clean"/>
     </Target>
     <Target Name="Make">
-        <CallTarget Targets="Oasis_Core:Make;Oasis_Hosting:Make;Oasis_Bpl:Make;Oasis_UI:Make;Oasis_Tests:Make"/>
+        <CallTarget Targets="Oasis_Core:Make;Oasis_Hosting:Make;Oasis_Otl:Make;Oasis_Bpl:Make;Oasis_UI:Make;Oasis_Tests:Make"/>
     </Target>
     <Import Project="$(BDS)\Bin\CodeGear.Group.Targets" Condition="Exists('$(BDS)\Bin\CodeGear.Group.Targets')"/>
 </Project>

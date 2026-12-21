@@ -38,6 +38,7 @@ type
     FToolbar: TPanel;
     FMounted: TList<string>;
     FViews: TList<TViewEntry>;
+    FDestroying: Boolean;
     procedure BuildUi;
     procedure Log(const AMsg: string);
     procedure RefreshList;
@@ -134,7 +135,12 @@ end;
 
 destructor TMainForm.Destroy;
 begin
-  FHost.Free;
+  FDestroying := True;
+  if FHost <> nil then
+  begin
+    FHost.Shutdown;
+    FreeAndNil(FHost);
+  end;
   FMounted.Free;
   FViews.Free;
   inherited Destroy;
@@ -362,11 +368,13 @@ begin
   for I := FViews.Count - 1 downto 0 do
     if FViews[I].View = AView then
     begin
-      Log('view removed: ' + AView.Caption);
+      if not FDestroying then
+        Log('view removed: ' + AView.Caption);
       FViews[I].Sheet.Free;   { frees the plugin's controls with it }
       FViews.Delete(I);
     end;
-  RefreshList;
+  if not FDestroying then
+    RefreshList;
 end;
 
 procedure TMainForm.RunSelfTest;

@@ -2,9 +2,11 @@
 
 { Sample BPL plugin. Implements IPlugin (via TOasisPlugin), registers an IGreeting
   service on Apply. A TSamplePluginFactory (a TOasisPluginFactory, i.e. a
-  refcounted TPersistent) is registered under OASIS_BPL_FACTORY_CLASS in the
-  initialization section so the host's TBplPluginLoader can find it via
-  FindClass and construct plugins through IOasisPluginFactory. }
+  TInterfacedPersistent whose _AddRef/_Release are non-refcounted - owned and
+  freed by TBplPluginLoader before UnloadPackage) is registered under
+  OASIS_BPL_FACTORY_CLASS in the initialization section so the host's
+  TBplPluginLoader can find it via FindClass and construct plugins through
+  IOasisPluginFactory. }
 
 interface
 

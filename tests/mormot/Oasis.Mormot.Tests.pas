@@ -221,26 +221,33 @@ procedure TMormotBridgeTests.Transient_Class_Mirror_New_Every_Resolve;
 var
   Ctx: IContext;
   List: TInterfaceResolverList;
-  Bridge: TMormotServicesPlugin;
+  Bridge: IPlugin;
   A, B: IMormotClock;
 begin
   TMormotClockImpl.Creates := 0;
+  Bridge := nil;
   Ctx := TContext.Create('t');
-  List := TInterfaceResolverList.Create;
-  List.Add(TypeInfo(IMormotClock), TMormotClockImpl);
-  { 桥对象保活到 Ctx.Dispose 之后：解析闭包捕获 resolver（对象引用），而
-    AOwnsResolver=True 的析构会释放 List——注册条目随 Ctx.Dispose 先释放，
-    再 Free 桥，顺序安全（brief 更正版，以此为准）。 }
-  Bridge := TMormotServicesPlugin.Create(List, [TypeInfo(IMormotClock)], True);
-  Bridge.Apply(Ctx);
-  A := Ctx.Services.Get(IMormotClock) as IMormotClock;
-  Assert.AreEqual(1, A.Tick);   { creation #1, observed through the mirror itself }
-  B := Ctx.Services.Get(IMormotClock) as IMormotClock;
-  Assert.AreEqual(2, B.Tick);   { per-resolve factory: every Get = a new instance }
-  Assert.AreEqual(2, TMormotClockImpl.Creates);
-  Assert.IsFalse(A = B);
-  Ctx.Dispose;
-  Bridge.Free;
+  try
+    List := TInterfaceResolverList.Create;
+    List.Add(TypeInfo(IMormotClock), TMormotClockImpl);
+    { 桥对象保活到 Ctx.Dispose 之后：解析闭包捕获 resolver（对象引用），而
+      AOwnsResolver=True 的析构会释放 List——注册条目随 Ctx.Dispose 先释放，
+      再释放桥，顺序安全（brief 更正版，以此为准）。 }
+    Bridge := TMormotServicesPlugin.Create(List, [TypeInfo(IMormotClock)], True);
+    Bridge.Apply(Ctx);
+    A := Ctx.Services.Get(IMormotClock) as IMormotClock;
+    Assert.AreEqual(1, A.Tick);   { creation #1, observed through the mirror itself }
+    B := Ctx.Services.Get(IMormotClock) as IMormotClock;
+    Assert.AreEqual(2, B.Tick);   { per-resolve factory: every Get = a new instance }
+    Assert.AreEqual(2, TMormotClockImpl.Creates);
+    Assert.IsFalse(A = B);
+  finally
+    try
+      Ctx.Dispose;
+    finally
+      Bridge := nil;
+    end;
+  end;
 end;
 
 procedure TMormotBridgeTests.Unload_Bridge_Cascades_Consumer;
@@ -270,61 +277,78 @@ procedure TMormotBridgeTests.Resolve_Failure_Raises_FactoryError;
 var
   Ctx: IContext;
   List: TInterfaceResolverList;
-  Bridge: TMormotServicesPlugin;
+  Bridge: IPlugin;
 begin
+  Bridge := nil;
   Ctx := TContext.Create('t');
-  List := TInterfaceResolverList.Create;   { 空容器：什么都解析不到 }
-  Bridge := TMormotServicesPlugin.Create(List, [TypeInfo(IMormotCalc)], True);
-  Bridge.Apply(Ctx);
-  Assert.WillRaise(
-    procedure var X: IInterface; begin X := Ctx.Services.Get(IMormotCalc); end,
-    EOasisServiceFactoryError);
-  Ctx.Dispose;
-  Bridge.Free;
+  try
+    List := TInterfaceResolverList.Create;   { 空容器：什么都解析不到 }
+    Bridge := TMormotServicesPlugin.Create(List, [TypeInfo(IMormotCalc)], True);
+    Bridge.Apply(Ctx);
+    Assert.WillRaise(
+      procedure var X: IInterface; begin X := Ctx.Services.Get(IMormotCalc); end,
+      EOasisServiceFactoryError);
+  finally
+    try
+      Ctx.Dispose;
+    finally
+      Bridge := nil;
+    end;
+  end;
 end;
 
 procedure TMormotBridgeTests.Repeated_Resolve_No_Refcount_Leak;
 var
   Ctx: IContext;
   List: TInterfaceResolverList;
-  Bridge: TMormotServicesPlugin;
+  Bridge: IPlugin;
   I: Integer;
   X: IInterface;
 begin
   { 共享实例连续解析 N 次：接收即接管纪律下计数恒平衡（泄漏兜底靠
     ReportMemoryLeaksOnShutdown，本用例验证行为不炸） }
+  Bridge := nil;
   Ctx := TContext.Create('t');
-  List := TInterfaceResolverList.Create;
-  List.Add(TypeInfo(IMormotCalc), TMormotCalcImpl.Create);
-  Bridge := TMormotServicesPlugin.Create(List, [TypeInfo(IMormotCalc)], True);
-  Bridge.Apply(Ctx);
-  for I := 1 to 5 do
-    X := Ctx.Services.Get(IMormotCalc);
-  X := nil;
-  Ctx.Dispose;
-  Bridge.Free;
+  try
+    List := TInterfaceResolverList.Create;
+    List.Add(TypeInfo(IMormotCalc), TMormotCalcImpl.Create);
+    Bridge := TMormotServicesPlugin.Create(List, [TypeInfo(IMormotCalc)], True);
+    Bridge.Apply(Ctx);
+    for I := 1 to 5 do
+      X := Ctx.Services.Get(IMormotCalc);
+    X := nil;
+  finally
+    try
+      Ctx.Dispose;
+    finally
+      Bridge := nil;
+    end;
+  end;
 end;
 
 procedure TMormotBridgeTests.OwnsResolver_True_Frees_Container;
 var
   List: TInterfaceResolverList;
-  Bridge: TMormotServicesPlugin;
+  Bridge: IPlugin;
 begin
   List := TInterfaceResolverList.Create;
   Bridge := TMormotServicesPlugin.Create(List, [TypeInfo(IMormotCalc)], True);
-  Bridge.Free;   { 若未释放 List，ReportMemoryLeaksOnShutdown 报 TInterfaceResolverList 泄漏 }
+  Bridge := nil;   { 若未释放 List，ReportMemoryLeaksOnShutdown 报 TInterfaceResolverList 泄漏 }
   Assert.Pass;
 end;
 
 procedure TMormotBridgeTests.OwnsResolver_False_Keeps_Container;
 var
   List: TInterfaceResolverList;
-  Bridge: TMormotServicesPlugin;
+  Bridge: IPlugin;
 begin
   List := TInterfaceResolverList.Create;
-  Bridge := TMormotServicesPlugin.Create(List, [TypeInfo(IMormotCalc)], False);
-  Bridge.Free;
-  List.Free;   { 调用方自己释放——若桥误释放，此处 double-free 炸 }
+  try
+    Bridge := TMormotServicesPlugin.Create(List, [TypeInfo(IMormotCalc)], False);
+    Bridge := nil;
+  finally
+    List.Free;   { 调用方自己释放——若桥误释放，此处 double-free 炸 }
+  end;
   Assert.Pass;
 end;
 
@@ -335,17 +359,20 @@ var
   Calc: IMormotCalc;
 begin
   Ctx := TContext.Create('t');
-  Ctx.Services.Register(IMormotCalc, TMormotCalcImpl.Create);
-  { mORMot DI 内核挂上 Oasis 解析源，再经 mORMot 自己的 Resolve 取回 }
-  Inj := TInterfaceResolverInjected.Create;
   try
-    Inj.InjectResolver([TOasisResolver.Create(Ctx.Services)], {OwnOtherResolvers=}True);
-    Assert.IsTrue(Inj.Resolve(TypeInfo(IMormotCalc), Calc));
-    Assert.AreEqual(9, Calc.Add(4, 5));
+    Ctx.Services.Register(IMormotCalc, TMormotCalcImpl.Create);
+    { mORMot DI 内核挂上 Oasis 解析源，再经 mORMot 自己的 Resolve 取回 }
+    Inj := TInterfaceResolverInjected.Create;
+    try
+      Inj.InjectResolver([TOasisResolver.Create(Ctx.Services)], {OwnOtherResolvers=}True);
+      Assert.IsTrue(Inj.Resolve(TypeInfo(IMormotCalc), Calc));
+      Assert.AreEqual(9, Calc.Add(4, 5));
+    finally
+      Inj.Free;
+    end;
   finally
-    Inj.Free;
+    Ctx.Dispose;
   end;
-  Ctx.Dispose;
 end;
 
 procedure TMormotBridgeTests.Reverse_Bridge_Failure_Path_Returns_False;
@@ -381,7 +408,7 @@ var
   Slot: IMormotCalc;
   Obj: IInterface;
   List: TInterfaceResolverList;
-  Bridge: TMormotServicesPlugin;
+  Bridge: IPlugin;
 begin
   TTrackedCalcImpl.Destroys := 0;
   Ctx := TContext.Create('t');
@@ -431,7 +458,7 @@ begin
         procedure begin Bridge.Apply(Ctx); end,
         EOasisError);
     finally
-      Bridge.Free;
+      Bridge := nil;
     end;
 
     List := TInterfaceResolverList.Create;
@@ -442,7 +469,7 @@ begin
           procedure begin Bridge.Apply(Ctx); end,
           EOasisError);
       finally
-        Bridge.Free;
+        Bridge := nil;
       end;
 
       Bridge := TMormotServicesPlugin.Create(List, [TypeInfo(Integer)], False);
@@ -451,7 +478,7 @@ begin
           procedure begin Bridge.Apply(Ctx); end,
           EOasisError);
       finally
-        Bridge.Free;
+        Bridge := nil;
       end;
     finally
       List.Free;
@@ -466,7 +493,7 @@ var
   Ctx, FwdCtx: IContext;
   Res: TOasisResolver;
   List: TInterfaceResolverList;
-  Bridge: TMormotServicesPlugin;
+  Bridge: IPlugin;
   Obj: IInterface;
 begin
   Ctx := TContext.Create('t');
@@ -502,7 +529,7 @@ begin
           procedure begin Bridge.Apply(Ctx); end,
           EOasisError);
       finally
-        Bridge.Free;
+        Bridge := nil;
       end;
 
       Bridge := TMormotServicesPlugin.Create(List, [TypeInfo(IZeroGuidIntf)], False);
@@ -511,7 +538,7 @@ begin
           procedure begin Bridge.Apply(Ctx); end,
           EOasisError);
       finally
-        Bridge.Free;
+        Bridge := nil;
       end;
 
       { Forward bridge must accept IInterface without raising }
@@ -525,8 +552,11 @@ begin
           Assert.IsNotNull(Pointer(Obj));
           Obj := nil;
         finally
-          FwdCtx.Dispose;
-          Bridge.Free;
+          try
+            FwdCtx.Dispose;
+          finally
+            Bridge := nil;
+          end;
         end;
       finally
         FwdCtx := nil;

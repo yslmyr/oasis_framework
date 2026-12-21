@@ -41,6 +41,12 @@ type
 
 implementation
 
+uses
+  System.Diagnostics;
+
+const
+  CThreadWaitTimeoutMs = 5000;
+
 type
   TFakeLayout = class
   public
@@ -167,6 +173,9 @@ var
   LCount: Integer;
   LDone: TEvent;
   LThread: TThread;
+  LWatch: TStopwatch;
+  LWait: TWaitResult;
+  LFinished: Boolean;
 begin
   LCount := 0;
   LScope := TEffectScope.Create;
@@ -187,14 +196,32 @@ begin
   LThread.FreeOnTerminate := False;
   try
     LThread.Start;
-    Assert.AreEqual(Ord(wrSignaled), Ord(LDone.WaitFor(3000)),
-      're-entering AddCleanup from a disposed-scope cleanup must not deadlock');
-    while not LThread.Finished do
-      TThread.Sleep(5);
-  finally
+  except
     LThread.Free;
     LDone.Free;
+    raise;
   end;
+  LWatch := TStopwatch.StartNew;
+  LWait := LDone.WaitFor(CThreadWaitTimeoutMs);
+  while (not LThread.Finished) and
+    (LWatch.ElapsedMilliseconds < CThreadWaitTimeoutMs) do
+    TThread.Sleep(5);
+  LFinished := LThread.Finished;
+  if LFinished then
+  begin
+    LThread.WaitFor;
+    LThread.Free;
+    LDone.Free;
+  end
+  else
+  begin
+    { Skip WaitFor/Free and keep LDone alive on timeout so a deadlocked
+      thread cannot hang the runner or touch a freed TEvent. }
+    LDone := nil;
+    Assert.Fail('AddCleanup_On_Disposed_Scope_Runs_Outside_Lock_No_Deadlock timed out after 5000ms');
+  end;
+  Assert.AreEqual(Ord(wrSignaled), Ord(LWait),
+    're-entering AddCleanup from a disposed-scope cleanup must not deadlock');
   Assert.AreEqual(2, LCount);
 
   Assert.WillRaise(

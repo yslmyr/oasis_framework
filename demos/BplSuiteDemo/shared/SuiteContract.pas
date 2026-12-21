@@ -1,10 +1,11 @@
 ﻿unit SuiteContract;
 
 (* Shared contract of the BPL Suite demo (demos/BplSuiteDemo), modeled after
-  the Interfaces/ folder of Tangram's AdvancedDemo: ONE unit every side
-  compiles from source - the host EXE and each BPL module. Interface identity
-  is by GUID + vtable (identical source on both sides), so no package has to
-  be shared beyond rtl/vcl.
+  the Interfaces/ folder of Tangram's AdvancedDemo. The host EXE compiles
+  SuiteContract.pas statically from source, while all feature BPL modules
+  require the shared SuiteContracts runtime package (SuiteContracts.dpk)
+  because the RTL refuses to load two BPLs containing the same unit.
+  Interface identity across the host/BPL boundary is by GUID + vtable.
 
   Roles:
     IShellHost   - implemented by the HOST main form (Tangram's IMainForm):

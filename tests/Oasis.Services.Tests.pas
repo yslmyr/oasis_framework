@@ -77,6 +77,9 @@ implementation
 uses
   System.Diagnostics, Oasis.Spin;
 
+const
+  CThreadWaitTimeoutMs = 5000;
+
 { TCounter }
 
 constructor TCounter.Create(AValue: Integer);
@@ -218,6 +221,8 @@ var
   LStop: Integer;
   LWorkers: array[0..3] of TThread;
   LErrors: array[0..3] of string;
+  LWatch: TStopwatch;
+  LTimedOut: Boolean;
   I: Integer;
 
   function SpawnReader(AIdx: Integer): TThread;
@@ -243,15 +248,24 @@ var
 
 begin
   LStop := 0;
+  LTimedOut := False;
+  for I := 0 to High(LWorkers) do
+    LWorkers[I] := nil;
   R := TServiceRegistry.Create(nil);
   R.Register(ICounter, TCounter.Create(0));
-  for I := 0 to High(LWorkers) do
-  begin
-    LErrors[I] := '';
-    LWorkers[I] := SpawnReader(I);
-    LWorkers[I].Start;
-  end;
   try
+    for I := 0 to High(LWorkers) do
+    begin
+      LErrors[I] := '';
+      LWorkers[I] := SpawnReader(I);
+      try
+        LWorkers[I].Start;
+      except
+        LWorkers[I].Free;
+        LWorkers[I] := nil;
+        raise;
+      end;
+    end;
     for I := 1 to 200 do
     begin
       R.Register(ICounter, TCounter.Create(I));
@@ -260,13 +274,30 @@ begin
     end;
   finally
     TInterlocked.Exchange(LStop, 1);
+    LWatch := TStopwatch.StartNew;
     for I := 0 to High(LWorkers) do
     begin
-      while not LWorkers[I].Finished do
+      if LWorkers[I] = nil then
+        Continue;
+      while (not LWorkers[I].Finished) and
+        (LWatch.ElapsedMilliseconds < CThreadWaitTimeoutMs) do
         TThread.Sleep(2);
-      LWorkers[I].Free;
+      if LWorkers[I].Finished then
+      begin
+        LWorkers[I].WaitFor;
+        LWorkers[I].Free;
+        LWorkers[I] := nil;
+      end
+      else
+      begin
+        { Skip WaitFor/Free on timeout so a hung reader cannot deadlock the runner. }
+        LWorkers[I] := nil;
+        LTimedOut := True;
+      end;
     end;
   end;
+  if LTimedOut then
+    Assert.Fail('Concurrent_Register_And_Resolve_Stress timed out after 5000ms');
   for I := 0 to High(LErrors) do
     Assert.AreEqual('', LErrors[I]);
 end;

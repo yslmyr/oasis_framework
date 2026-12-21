@@ -72,13 +72,16 @@ begin
   LLock := TCriticalSection.Create;
   try
     LScope := TEffectScope.Create;
-    LBus := TAsyncEventBus.Create(LScope, nil);
-    LBus.OnAsync('e', procedure(const A: array of const) begin LLock.Enter; Inc(LCount); LLock.Leave; end);
-    LBus.OnAsync('e', procedure(const A: array of const) begin LLock.Enter; Inc(LCount); LLock.Leave; end);
-    LBus.OnAsync('e', procedure(const A: array of const) begin LLock.Enter; Inc(LCount); LLock.Leave; end);
-    Assert.AreEqual(3, LBus.Parallel('e', []));
-    Assert.AreEqual(3, LCount);
-    LScope.Dispose;
+    try
+      LBus := TAsyncEventBus.Create(LScope, nil);
+      LBus.OnAsync('e', procedure(const A: array of const) begin LLock.Enter; Inc(LCount); LLock.Leave; end);
+      LBus.OnAsync('e', procedure(const A: array of const) begin LLock.Enter; Inc(LCount); LLock.Leave; end);
+      LBus.OnAsync('e', procedure(const A: array of const) begin LLock.Enter; Inc(LCount); LLock.Leave; end);
+      Assert.AreEqual(3, LBus.Parallel('e', []));
+      Assert.AreEqual(3, LCount);
+    finally
+      LScope.Dispose;
+    end;
   finally
     LLock.Free;
   end;
@@ -95,12 +98,15 @@ begin
   LLock := TCriticalSection.Create;
   try
     LScope := TEffectScope.Create;
-    LBus := TAsyncEventBus.Create(LScope, nil);
-    LBus.OnAsync('e', procedure(const A: array of const) begin raise Exception.Create('boom'); end);
-    LBus.OnAsync('e', procedure(const A: array of const) begin LLock.Enter; Inc(LCount); LLock.Leave; end);
-    Assert.WillRaise(procedure begin LBus.Parallel('e', []); end, EOasisEventError);
-    Assert.AreEqual(1, LCount, 'second listener must run despite the first raising');
-    LScope.Dispose;
+    try
+      LBus := TAsyncEventBus.Create(LScope, nil);
+      LBus.OnAsync('e', procedure(const A: array of const) begin raise Exception.Create('boom'); end);
+      LBus.OnAsync('e', procedure(const A: array of const) begin LLock.Enter; Inc(LCount); LLock.Leave; end);
+      Assert.WillRaise(procedure begin LBus.Parallel('e', []); end, EOasisEventError);
+      Assert.AreEqual(1, LCount, 'second listener must run despite the first raising');
+    finally
+      LScope.Dispose;
+    end;
   finally
     LLock.Free;
   end;
@@ -117,12 +123,15 @@ begin
   LLock := TCriticalSection.Create;
   try
     LScope := TEffectScope.Create;
-    LBus := TAsyncEventBus.Create(LScope, nil);
-    LBus.OnAsync('e', procedure(const A: array of const) begin LLock.Enter; Inc(LCount); LLock.Leave; end);
-    LBus.OnAsync('e', procedure(const A: array of const) begin LLock.Enter; Inc(LCount); LLock.Leave; end);
-    Assert.AreEqual(2, LBus.SerialAsync('e', []));
-    Assert.AreEqual(2, LCount);
-    LScope.Dispose;
+    try
+      LBus := TAsyncEventBus.Create(LScope, nil);
+      LBus.OnAsync('e', procedure(const A: array of const) begin LLock.Enter; Inc(LCount); LLock.Leave; end);
+      LBus.OnAsync('e', procedure(const A: array of const) begin LLock.Enter; Inc(LCount); LLock.Leave; end);
+      Assert.AreEqual(2, LBus.SerialAsync('e', []));
+      Assert.AreEqual(2, LCount);
+    finally
+      LScope.Dispose;
+    end;
   finally
     LLock.Free;
   end;
@@ -139,13 +148,17 @@ begin
   LLock := TCriticalSection.Create;
   try
     LScope := TEffectScope.Create;
-    LBus := TAsyncEventBus.Create(LScope, nil);
-    LBus.OnAsync('e', procedure(const A: array of const) begin LLock.Enter; Inc(LCount); LLock.Leave; end);
-    Assert.AreEqual(1, LBus.Parallel('e', []));
-    Assert.AreEqual(1, LCount);
-    LScope.Dispose;                          // auto-unsubscribe
-    Assert.AreEqual(0, LBus.Parallel('e', []), 'no async listeners after scope disposed');
-    Assert.AreEqual(1, LCount);
+    try
+      LBus := TAsyncEventBus.Create(LScope, nil);
+      LBus.OnAsync('e', procedure(const A: array of const) begin LLock.Enter; Inc(LCount); LLock.Leave; end);
+      Assert.AreEqual(1, LBus.Parallel('e', []));
+      Assert.AreEqual(1, LCount);
+      LScope.Dispose;                          // auto-unsubscribe
+      Assert.AreEqual(0, LBus.Parallel('e', []), 'no async listeners after scope disposed');
+      Assert.AreEqual(1, LCount);
+    finally
+      LScope.Dispose;
+    end;
   finally
     LLock.Free;
   end;
@@ -159,12 +172,15 @@ var
 begin
   LRan := False;
   LScope := TEffectScope.Create;
-  LBus := TAsyncEventBus.Create(LScope, nil);   // viewed as the sync interface
-  Assert.IsTrue(Supports(LBus, IAsyncEventBus), 'async bus must be QI-able to IAsyncEventBus');
-  LBus.On('sync', procedure(const A: array of const) begin LRan := True; end);
-  LBus.Emit('sync', []);
-  Assert.IsTrue(LRan, 'synchronous On/Emit must still work (inherited)');
-  LScope.Dispose;
+  try
+    LBus := TAsyncEventBus.Create(LScope, nil);   // viewed as the sync interface
+    Assert.IsTrue(Supports(LBus, IAsyncEventBus), 'async bus must be QI-able to IAsyncEventBus');
+    LBus.On('sync', procedure(const A: array of const) begin LRan := True; end);
+    LBus.Emit('sync', []);
+    Assert.IsTrue(LRan, 'synchronous On/Emit must still work (inherited)');
+  finally
+    LScope.Dispose;
+  end;
 end;
 
 procedure TOtlEventsTests.Context_Uses_AsyncEventBus_When_Registered;
@@ -180,14 +196,17 @@ begin
     LLock := TCriticalSection.Create;
     try
       Ctx := TContext.Create('root');
-      Assert.IsTrue(Supports(Ctx.Events, IAsyncEventBus),
-        'context bus must be IAsyncEventBus after registration');
-      LBus := Ctx.Events as IAsyncEventBus;
-      LBus.OnAsync('e', procedure(const A: array of const) begin LLock.Enter; Inc(LCount); LLock.Leave; end);
-      LBus.OnAsync('e', procedure(const A: array of const) begin LLock.Enter; Inc(LCount); LLock.Leave; end);
-      Assert.AreEqual(2, LBus.Parallel('e', []));
-      Assert.AreEqual(2, LCount);
-      Ctx.Dispose;
+      try
+        Assert.IsTrue(Supports(Ctx.Events, IAsyncEventBus),
+          'context bus must be IAsyncEventBus after registration');
+        LBus := Ctx.Events as IAsyncEventBus;
+        LBus.OnAsync('e', procedure(const A: array of const) begin LLock.Enter; Inc(LCount); LLock.Leave; end);
+        LBus.OnAsync('e', procedure(const A: array of const) begin LLock.Enter; Inc(LCount); LLock.Leave; end);
+        Assert.AreEqual(2, LBus.Parallel('e', []));
+        Assert.AreEqual(2, LCount);
+      finally
+        Ctx.Dispose;
+      end;
     finally
       LLock.Free;
     end;
@@ -208,22 +227,25 @@ begin
   LLock := TCriticalSection.Create;
   try
     LScope := TEffectScope.Create;
-    LBus := TAsyncEventBus.Create(LScope, nil);
-    LDisposer := LBus.OnAsync('e',
-      procedure(const A: array of const)
-      begin
-        LLock.Enter;
-        Inc(LCount);
-        LLock.Leave;
-      end);
-    Assert.IsTrue(Assigned(LDisposer));
-    Assert.AreEqual(1, LBus.Parallel('e', []));
-    Assert.AreEqual(1, LCount);
-    LDisposer();
-    LDisposer();
-    Assert.AreEqual(0, LBus.Parallel('e', []));
-    Assert.AreEqual(1, LCount);
-    LScope.Dispose;
+    try
+      LBus := TAsyncEventBus.Create(LScope, nil);
+      LDisposer := LBus.OnAsync('e',
+        procedure(const A: array of const)
+        begin
+          LLock.Enter;
+          Inc(LCount);
+          LLock.Leave;
+        end);
+      Assert.IsTrue(Assigned(LDisposer));
+      Assert.AreEqual(1, LBus.Parallel('e', []));
+      Assert.AreEqual(1, LCount);
+      LDisposer();
+      LDisposer();
+      Assert.AreEqual(0, LBus.Parallel('e', []));
+      Assert.AreEqual(1, LCount);
+    finally
+      LScope.Dispose;
+    end;
   finally
     LLock.Free;
   end;
@@ -703,31 +725,35 @@ begin
   LLock := TCriticalSection.Create;
   try
     LScope := TEffectScope.Create;
-    LBus := TAsyncEventBus.Create(LScope, nil);
-    { Missing event key }
-    LBus.RemoveAsyncListener('missing', 1);
+    try
+      LBus := TAsyncEventBus.Create(LScope, nil);
+      { Missing event key }
+      LBus.RemoveAsyncListener('missing', 1);
 
-    { Existing event key, absent tokens }
-    LBus.OnAsync('e',
-      procedure(const A: array of const)
-      begin
-        LLock.Enter;
-        Inc(LCount);
-        LLock.Leave;
-      end);
-    LBus.OnAsync('e',
-      procedure(const A: array of const)
-      begin
-        LLock.Enter;
-        Inc(LCount);
-        LLock.Leave;
-      end);
-    LBus.RemoveAsyncListener('e', 999999);
-    LBus.RemoveAsyncListener('e', -1);
-    Assert.AreEqual(2, LBus.Parallel('e', []));
-    Assert.AreEqual(2, LCount);
-    LScope.Dispose;
-    Assert.AreEqual(0, LBus.Parallel('e', []));
+      { Existing event key, absent tokens }
+      LBus.OnAsync('e',
+        procedure(const A: array of const)
+        begin
+          LLock.Enter;
+          Inc(LCount);
+          LLock.Leave;
+        end);
+      LBus.OnAsync('e',
+        procedure(const A: array of const)
+        begin
+          LLock.Enter;
+          Inc(LCount);
+          LLock.Leave;
+        end);
+      LBus.RemoveAsyncListener('e', 999999);
+      LBus.RemoveAsyncListener('e', -1);
+      Assert.AreEqual(2, LBus.Parallel('e', []));
+      Assert.AreEqual(2, LCount);
+      LScope.Dispose;
+      Assert.AreEqual(0, LBus.Parallel('e', []));
+    finally
+      LScope.Dispose;
+    end;
   finally
     LLock.Free;
   end;
@@ -824,11 +850,14 @@ begin
       LHits := 0;
       LBus := TAsyncEventBus.Create(nil, nil);
       LScope := MakeReenterIsActiveOtlScope(LBus, @LHits);
-      LBus.SetOwnerScope(LScope);
-      LBus.OnAsync('e', procedure(const A: array of const) begin end);
-      Assert.AreEqual<Integer>(1, TInterlocked.CompareExchange(LHits, 0, 0));
-      LBus.SetOwnerScope(nil);
-      LScope.Dispose;
+      try
+        LBus.SetOwnerScope(LScope);
+        LBus.OnAsync('e', procedure(const A: array of const) begin end);
+        Assert.AreEqual<Integer>(1, TInterlocked.CompareExchange(LHits, 0, 0));
+      finally
+        LBus.SetOwnerScope(nil);
+        LScope.Dispose;
+      end;
     end);
 end;
 

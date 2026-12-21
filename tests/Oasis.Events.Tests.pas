@@ -64,6 +64,34 @@ type
 
 implementation
 
+uses
+  System.Diagnostics;
+
+const
+  CThreadWaitTimeoutMs = 5000;
+
+procedure JoinAndFreeThread(var AThread: TThread; const ALabel: string;
+  ATimeoutMs: Int64 = CThreadWaitTimeoutMs);
+var
+  LWatch: TStopwatch;
+begin
+  LWatch := TStopwatch.StartNew;
+  while (not AThread.Finished) and (LWatch.ElapsedMilliseconds < ATimeoutMs) do
+    TThread.Sleep(5);
+  if AThread.Finished then
+  begin
+    AThread.WaitFor;
+    AThread.Free;
+    AThread := nil;
+  end
+  else
+  begin
+    { Skip WaitFor/Free on timeout so a hung thread cannot deadlock the runner. }
+    AThread := nil;
+    Assert.Fail(ALabel + ' timed out after ' + IntToStr(ATimeoutMs) + 'ms');
+  end;
+end;
+
 { Each On() registration creates a bus<->scope reference cycle that is broken by
   disposing the scope. These tests dispose their scopes explicitly. }
 
@@ -387,60 +415,67 @@ begin
   LSeenVal := 0;
   LStashed := nil;
   LScope := TEffectScope.Create;
-  LBus := TEventBus.Create(LScope, nil);
-  LBus.OnWaterfall('w',
-    procedure(const A: array of const; const ANext: TWaterfallNext)
-    var
-      LBgNext: TWaterfallNext;
-      LBgThread: TThread;
-    begin
-      LStashed := ANext;
-      LBgNext := ANext;
-      { Cross-thread Next while Waterfall is still running must be ignored. }
-      LBgThread := TThread.CreateAnonymousThread(
-        procedure
-        begin
-          LBgNext([42]);
-        end);
-      LBgThread.FreeOnTerminate := False;
-      try
-        LBgThread.Start;
-        while not LBgThread.Finished do
-          TThread.Sleep(5);
-      finally
-        LBgThread.Free;
-      end;
-      Assert.AreEqual(0, LSecondCount);
-      ANext([7]);
-    end);
-  LBus.OnWaterfall('w',
-    procedure(const A: array of const; const ANext: TWaterfallNext)
-    begin
-      Inc(LSecondCount);
-      if (Length(A) >= 1) and (A[0].VType = vtInteger) then
-        LSeenVal := A[0].VInteger;
-      ANext(A);
-    end);
-  Assert.IsTrue(LBus.Waterfall('w', [1]));
-  Assert.AreEqual(1, LSecondCount);
-  Assert.AreEqual(7, LSeenVal);
-
-  LThread := TThread.CreateAnonymousThread(
-    procedure
-    begin
-      LStashed([99]);
-    end);
-  LThread.FreeOnTerminate := False;
   try
-    LThread.Start;
-    while not LThread.Finished do
-      TThread.Sleep(5);
+    LBus := TEventBus.Create(LScope, nil);
+    LBus.OnWaterfall('w',
+      procedure(const A: array of const; const ANext: TWaterfallNext)
+      var
+        LBgNext: TWaterfallNext;
+        LBgThread: TThread;
+      begin
+        LStashed := ANext;
+        LBgNext := ANext;
+        { Cross-thread Next while Waterfall is still running must be ignored. }
+        LBgThread := TThread.CreateAnonymousThread(
+          procedure
+          begin
+            LBgNext([42]);
+          end);
+        LBgThread.FreeOnTerminate := False;
+        try
+          LBgThread.Start;
+        except
+          LBgThread.Free;
+          LBgThread := nil;
+          raise;
+        end;
+        JoinAndFreeThread(LBgThread,
+          'Waterfall_Cross_Thread_Next_While_Running');
+        Assert.AreEqual(0, LSecondCount);
+        ANext([7]);
+      end);
+    LBus.OnWaterfall('w',
+      procedure(const A: array of const; const ANext: TWaterfallNext)
+      begin
+        Inc(LSecondCount);
+        if (Length(A) >= 1) and (A[0].VType = vtInteger) then
+          LSeenVal := A[0].VInteger;
+        ANext(A);
+      end);
+    Assert.IsTrue(LBus.Waterfall('w', [1]));
+    Assert.AreEqual(1, LSecondCount);
+    Assert.AreEqual(7, LSeenVal);
+
+    LThread := TThread.CreateAnonymousThread(
+      procedure
+      begin
+        LStashed([99]);
+      end);
+    LThread.FreeOnTerminate := False;
+    try
+      LThread.Start;
+    except
+      LThread.Free;
+      LThread := nil;
+      raise;
+    end;
+    JoinAndFreeThread(LThread,
+      'Waterfall_Cross_Thread_Next_After_Return');
+    Assert.AreEqual(1, LSecondCount);
+    LStashed := nil;
   finally
-    LThread.Free;
+    LScope.Dispose;
   end;
-  Assert.AreEqual(1, LSecondCount);
-  LStashed := nil;
-  LScope.Dispose;
 end;
 
 procedure TEventsTests.On_NilHandler_Raises_EOasisError;

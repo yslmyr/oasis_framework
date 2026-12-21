@@ -11,9 +11,10 @@
 
   The factory is a TInterfacedPersistent (RegisterClass-compatible, since it
   must descend from TPersistent) that implements IOasisPluginFactory. The host
-  casts the located object to IOasisPluginFactory by GUID (interface identity is
-  by GUID, so the host and BPL may each statically contain their own copy of
-  this unit).
+  casts the located object to IOasisPluginFactory by GUID; in this framework
+  Oasis.BplContract is bundled inside the Oasis.Bpl runtime package together
+  with Oasis.BplLoader, so hosts and plugin BPLs that require Oasis.Bpl share
+  this single packaged unit (do not duplicate it statically inside BPLs).
 
   MULTI-BPL PROTOCOL: the rtl class list rejects duplicate registrations
   ('Duplicates not allowed'), so TWO BPLs can never both register the
