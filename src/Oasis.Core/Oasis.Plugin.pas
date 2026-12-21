@@ -1,19 +1,17 @@
 ﻿unit Oasis.Plugin;
 
-{ Oasis framework - plugin authoring helpers. IPlugin lives in Oasis.Context; this
-  unit adds a convenience base class (subclasses set dependencies in the
-  constructor and override Apply) and a descriptor record used by the Host
-  catalog. }
+{ Oasis framework - plugin authoring helper. IPlugin lives in Oasis.Context;
+  this unit provides the TOasisPlugin convenience base class, which merges
+  dependencies declared via AddInject and [Inject] fields. }
 
 interface
 
 uses
   System.SysUtils,
-  Oasis.Types, Oasis.Context, Oasis.Inject;
+  Oasis.Context, Oasis.Inject;
 
 type
-  { Convenience base implementing IPlugin. Call AddInject(<service GUID>) in the
-    constructor to declare dependencies; override Apply. }
+  /// <summary>Convenience base class implementing IPlugin; declare dependencies via AddInject or [Inject] fields and override Apply.</summary>
   TOasisPlugin = class(TInterfacedObject, IPlugin)
   strict private
     FName: string;
@@ -21,12 +19,18 @@ type
     FInjectMerged: TArray<TGUID>;   { manual ∪ [Inject]-field GUIDs, built once }
     FInjectComputed: Boolean;       { guards the one-time merge above }
   protected
+    /// <summary>Registers a manual service dependency GUID and invalidates the cached merged list.</summary>
     procedure AddInject(const AGUID: TGUID);
+    /// <summary>Logical plugin name returned by PluginName.</summary>
     property Name: string read FName write FName;
   public
+    /// <summary>Initializes the plugin with the given logical name.</summary>
     constructor Create(const AName: string);
+    /// <summary>Returns the logical plugin name.</summary>
     function PluginName: string; virtual;
+    /// <summary>Returns the deduplicated union of manual AddInject GUIDs and [Inject] field GUIDs (computed once until AddInject is called again).</summary>
     function Inject: TArray<TGUID>; virtual;
+    /// <summary>Registers the plugin's services, event listeners, and side effects on Ctx.</summary>
     procedure Apply(const Ctx: IContext); virtual; abstract;
   end;
 

@@ -4,6 +4,7 @@
   dependency-activation machinery (pending queue + rescan-on-register). Mount:
   'kind:name' routing; bare name uses the first loader. Fires lifecycle events.
   Dependency ordering is resolved at runtime: a plugin activates as soon as its
+  declared dependencies are registered.
   THREAD MODEL: Host lifecycle and state-query methods (Use, Mount, TryMount,
   Unload, Reconcile, Start, Shutdown, PendingPlugins, FailedPlugins,
   PluginState) must be called on the thread that created the host. Background
@@ -27,6 +28,10 @@ const
   EV_HOST_PLUGIN_FAILED : TEventKey = 'host/plugin_failed';
 
 type
+  /// <summary>
+  /// Coordinates the root context, plugin loaders, pending dependency queue,
+  /// and lifecycle events. Lifecycle and query methods must run on the owning thread.
+  /// </summary>
   THost = class
   strict private type
     TFailedEntry = record
@@ -61,9 +66,9 @@ type
       out ABindings: TArray<TLoadedBinding>): Boolean;
     function  IsPendingLocked(const AName: string): Boolean;
     procedure RecordFailure(const APluginName, AMessage: string; AInRoot: Boolean);
-    function  DepsSatisfied(APlugin: IPlugin): Boolean;
-    procedure DoActivate(APlugin: IPlugin);
-    function  MountPluginInternal(APlugin: IPlugin; out AEnteredRoot: Boolean;
+    function  DepsSatisfied(const APlugin: IPlugin): Boolean;
+    procedure DoActivate(const APlugin: IPlugin);
+    function  MountPluginInternal(const APlugin: IPlugin; out AEnteredRoot: Boolean;
       const AKnownName: string = ''): Boolean;
     procedure MountSourceInner(const ASource: string;
       out ARollback: TLoadedBinding; out ANeedRollback: Boolean);
@@ -79,37 +84,57 @@ type
       out APlugin: IPlugin; out APluginName: string;
       out AErrMsg: string): Boolean;
   public
+    /// <summary>Creates a host bound to the calling thread.</summary>
     constructor Create;
+    /// <summary>Fallback cleanup; callers must invoke Shutdown explicitly on the owning thread before Destroy.</summary>
     destructor Destroy; override;
+    /// <summary>Returns the host root IContext.</summary>
     function  Root: IContext;
+    /// <summary>Registers a plugin loader for Mount(ASource) routing.</summary>
     procedure Use(ALoader: IPluginLoader);
+    /// <summary>Mounts APlugin immediately if dependencies exist, or queues it as fsPending.</summary>
     procedure Mount(APlugin: IPlugin); overload;
-    { Config-aware mount: returns False (and skips mounting) when an IOasisConfig
-      service is registered and marks this plugin "disabled". }
-    function  TryMount(APlugin: IPlugin): Boolean; overload;
+    /// <summary>
+    /// Config-aware mount: returns False (and skips mounting) when an IOasisConfig
+    /// service is registered and marks this plugin "disabled".
+    /// </summary>
+    function  TryMount(APlugin: IPlugin): Boolean;
+    /// <summary>Resolves and mounts a plugin via registered loaders using 'kind:name' or bare source routing.</summary>
     procedure Mount(const ASource: string); overload;
-    { Unmount a plugin (pending, active, or failed) and unload any loader
-      package binding created via Mount(ASource) after its fiber drops refs. }
+    /// <summary>
+    /// Unmounts a plugin (pending, active, or failed) and unloads any loader
+    /// package binding created via Mount(ASource) after its fiber drops refs
+    /// (deferred until the outermost Mount/RescanPending returns when called inside Apply).
+    /// </summary>
     function  Unload(const APluginName: string): Boolean;
-    { Drain deferred off-thread service additions/removals and rescan pending
-      plugins on the owning thread. Invoked automatically via TThread.Queue
-      after Start on MainThreadID (when the app pumps CheckSynchronize), or
-      explicitly by callers / non-main-thread hosts. }
+    /// <summary>
+    /// Drains deferred off-thread service additions/removals and rescans pending
+    /// plugins on the owning thread. Invoked automatically via TThread.Queue
+    /// after Start on MainThreadID (when the app pumps CheckSynchronize), or
+    /// explicitly by callers / non-main-thread hosts.
+    /// </summary>
     procedure Reconcile;
+    /// <summary>Emits EV_HOST_STARTING, reconciles pending work, marks started, and emits EV_HOST_STARTED.</summary>
     procedure Start;
-    { Shuts down the host on the owning thread: emits EV_HOST_STOPPING (when
-      started), detaches host callbacks, disposes the root context, and clears
-      FPending/FMounted/FLoaded. Clearing FLoaded deliberately does NOT call
-      Loader.Unload - loaded BPL packages remain permanently resident for the
-      process lifetime (call Host.Unload explicitly before Shutdown if package
-      unloading is required). }
+    /// <summary>
+    /// Shuts down the host on the owning thread: emits EV_HOST_STOPPING (when
+    /// started), detaches host callbacks, disposes the root context, and clears
+    /// FPending/FMounted/FLoaded. Clearing FLoaded deliberately does NOT call
+    /// Loader.Unload - loaded BPL packages remain permanently resident for the
+    /// process lifetime (call Host.Unload explicitly before Shutdown if package
+    /// unloading is required).
+    /// </summary>
     procedure Shutdown;
+    /// <summary>Returns names of plugins currently waiting in the host pending queue.</summary>
     function  PendingPlugins: TArray<string>;
+    /// <summary>Returns names of plugins recorded as failed (pruning entries healed or unloaded).</summary>
     function  FailedPlugins: TArray<string>;
-    { Fiber state machine (Cordis) across BOTH layers: a plugin waiting for its
-      dependencies is fsPending (Host-level queue); everything else comes from
-      the root context (fsLoading/fsActive/fsUnloading/fsFailed; fsDisposed for
-      unknown or removed names). }
+    /// <summary>
+    /// Fiber state machine (Cordis) across BOTH layers: a plugin waiting for its
+    /// dependencies is fsPending (Host-level queue); everything else comes from
+    /// the root context (fsLoading/fsActive/fsUnloading/fsFailed; fsDisposed for
+    /// unknown or removed names).
+    /// </summary>
     function  PluginState(const APluginName: string): TFiberState;
   end;
 
@@ -259,6 +284,7 @@ procedure THostReconcileDispatcher.PumpMainThread;
 var
   LSnap: TArray<THost>;
   LHost: THost;
+  LErrors: TOasisErrorBag;
 begin
   FLock.Enter;
   try
@@ -268,12 +294,20 @@ begin
   finally
     FLock.Leave;
   end;
+  LErrors := Default(TOasisErrorBag);
   { Caller contract (NEW-5): callers must invoke THost.Shutdown on the owning
     thread before Destroy so UnregisterHost removes the host before any queued
     PumpMainThread callback can observe a half-destroyed instance. }
   for LHost in LSnap do
     if IsLive(LHost) then
+    try
       LHost.Reconcile;
+    except
+      on E: Exception do
+        LErrors.Add(E);
+    end;
+  if LErrors.HasErrors then
+    raise EOasisError.Create('Host reconcile errors: ' + string.Join('; ', LErrors.ToArray));
 end;
 
 { THost }
@@ -470,7 +504,7 @@ begin
   end;
 end;
 
-function THost.DepsSatisfied(APlugin: IPlugin): Boolean;
+function THost.DepsSatisfied(const APlugin: IPlugin): Boolean;
 var
   LGUID: TGUID;
 begin
@@ -482,7 +516,7 @@ begin
   Result := True;
 end;
 
-procedure THost.DoActivate(APlugin: IPlugin);
+procedure THost.DoActivate(const APlugin: IPlugin);
 begin
   FRoot.Plugin(APlugin);
   if (FRoot.PluginState(APlugin.PluginName) <> fsDisposed) and
@@ -738,7 +772,7 @@ begin
   Result := True;
 end;
 
-function THost.MountPluginInternal(APlugin: IPlugin; out AEnteredRoot: Boolean;
+function THost.MountPluginInternal(const APlugin: IPlugin; out AEnteredRoot: Boolean;
   const AKnownName: string = ''): Boolean;
 var
   LName: string;

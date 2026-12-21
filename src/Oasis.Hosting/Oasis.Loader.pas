@@ -11,37 +11,50 @@ uses
   Oasis.Types, Oasis.Errors, Oasis.Context;
 
 type
+  /// <summary>Deferred factory returning a new IPlugin instance.</summary>
   TPluginFactory = reference to function: IPlugin;
 
-  { Plugin loader contract.
-    Unload lifetime contract: before calling Unload(AFactory), callers must
-    ensure all references to objects created by the loaded module (including
-    BPL-backed plugins/services) are destroyed, explicitly including Delphi
-    compiler-generated hidden interface temporaries such as P := Factory() in
-    the same begin..end block as Unload. Isolate Factory() instantiation into
-    a helper procedure/function so temporaries are released before Unload
-    (THost.Unload guarantees this internally via DetachPlugin). }
+  /// <summary>
+  /// Plugin loader contract.
+  /// Unload lifetime contract: before calling Unload(AFactory), callers must
+  /// ensure all references to objects created by the loaded module (including
+  /// BPL-backed plugins/services) are destroyed, explicitly including Delphi
+  /// compiler-generated hidden interface temporaries such as P := Factory() in
+  /// the same begin..end block as Unload. Isolate Factory() instantiation into
+  /// a helper procedure/function so temporaries are released before Unload
+  /// (THost.Unload guarantees this internally via DetachPlugin).
+  /// </summary>
   IPluginLoader = interface
     ['{F6A7B8C9-D0E1-4F2A-3B4C-5D6E7F809102}']
+    /// <summary>Returns the loader kind prefix (for example 'inproc' or 'bpl').</summary>
     function  Kind: string;
+    /// <summary>Resolves ASource and returns a factory producing IPlugin instances.</summary>
     function  Load(const ASource: string): TPluginFactory;
+    /// <summary>Releases any module resources associated with AFactory.</summary>
     procedure Unload(const AFactory: TPluginFactory);
   end;
 
-  { In-process loader: plugin classes or factories registered at startup. }
+  /// <summary>In-process loader for plugin classes or factories registered at startup.</summary>
   TInProcPluginLoader = class(TInterfacedObject, IPluginLoader)
   strict private
     FMap: TDictionary<string, TPluginFactory>;
   public
+    /// <summary>Creates an in-process loader with case-insensitive plugin name lookup.</summary>
     constructor Create;
     destructor Destroy; override;
+    /// <summary>Returns 'inproc'.</summary>
     function  Kind: string;
+    /// <summary>Registers a plugin class implementing IPlugin with a public/published parameterless Create; raises EOasisLoaderError for empty/whitespace AName.</summary>
     procedure Register(const AName: string; AClass: TInterfacedClass); overload;
+    /// <summary>Registers a plugin factory delegate under AName; raises EOasisLoaderError for empty/whitespace AName or nil AFactory.</summary>
     procedure Register(const AName: string; AFactory: TPluginFactory); overload;
+    /// <summary>Returns the registered factory for ASource or raises EOasisLoaderError if unknown.</summary>
     function  Load(const ASource: string): TPluginFactory;
+    /// <summary>No-op for compiled-in plugin registrations.</summary>
     procedure Unload(const AFactory: TPluginFactory);
   end;
 
+/// <summary>Finds a public or published parameterless Create constructor starting from the most-derived class without allowing a base ctor to shadow derived ctors.</summary>
 function FindZeroArgCtor(const AType: TRttiType): TRttiMethod;
 
 implementation
@@ -101,6 +114,8 @@ var
   LCtx: TRttiContext;
   LClass: TInterfacedClass;
 begin
+  if AName.Trim = '' then
+    raise EOasisLoaderError.Create('Plugin name cannot be empty');
   if AClass = nil then
     raise EOasisLoaderError.Create('Plugin class cannot be nil');
   if AClass.GetInterfaceEntry(IPlugin) = nil then
@@ -144,6 +159,8 @@ end;
 
 procedure TInProcPluginLoader.Register(const AName: string; AFactory: TPluginFactory);
 begin
+  if AName.Trim = '' then
+    raise EOasisLoaderError.Create('Plugin name cannot be empty');
   if not Assigned(AFactory) then
     raise EOasisLoaderError.Create('Plugin factory cannot be nil');
   FMap.AddOrSetValue(AName, AFactory);

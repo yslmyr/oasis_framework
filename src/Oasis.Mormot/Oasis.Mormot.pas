@@ -31,67 +31,55 @@ interface
 
 uses
   System.SysUtils,
-  Oasis.Types, Oasis.Errors, Oasis.Services, Oasis.Context, Oasis.Plugin,
+  Oasis.Errors, Oasis.Services, Oasis.Context, Oasis.Plugin,
   mormot.core.base, mormot.core.rtti, mormot.core.interfaces;
 
 type
-  { Mirrors a mORMot resolver's interfaces into the Oasis registry as
-    per-resolve factories (every resolve pierces through to mORMot; sic*
-    lifetimes stay owned by the mORMot container - a shared instance stays
-    shared, a transient class registration yields a fresh instance per
-    resolve; a lazy-singleton memo would wrongly freeze that). Unmounting the
-    bridge cascades to Oasis consumers. AInterfaces are TypeInfo(Ixxx)
-    values - compile-time checked; Apply rejects nil, non-interface RTTI,
-    interfaces lacking ifHasGuid, and explicit all-zero GUIDs with
-    EOasisError (IInterface is allowed).
-
-    Lifetime / thread-safety boundary: mORMot2 sicShared reuses one instance
-    for all calls (the service implementation must be thread-safe), whereas
-    sicPerThread keeps one instance per calling thread. Because every mirrored
-    entry uses RegisterTransient, each Oasis resolve pierces through to
-    mORMot2 and preserves those semantics instead of freezing the first
-    result. TServiceContainer and TInterfaceResolverInjected are NOT
-    thread-safe; concurrent access requires external synchronization, and
-    concurrent bridge unload/destruction while factories are executing
-    violates the host contract. }
+  /// <summary>
+  /// Mirrors a mORMot2 resolver's interfaces into the Oasis registry as
+  /// per-resolve factories (RegisterTransient), preserving mORMot2 sic*
+  /// lifetimes (sicShared/sicPerThread/transient). Unmounting cascades to
+  /// Oasis consumers. Apply rejects nil, non-interface RTTI, interfaces
+  /// lacking ifHasGuid, and explicit all-zero GUIDs with EOasisError
+  /// (IInterface is allowed). TServiceContainer and TInterfaceResolverInjected
+  /// are NOT thread-safe; callers must synchronize externally and drain
+  /// consumers before unloading/destroying the resolver.
+  /// </summary>
   TMormotServicesPlugin = class(TOasisPlugin)
   strict private
     FResolver: TInterfaceResolver;
     FOwnsResolver: Boolean;
     FInterfaces: TArray<PRttiInfo>;
   public
+    /// <summary>Creates a bridge plugin mirroring AInterfaces from AResolver; frees AResolver on Destroy when AOwnsResolver is True.</summary>
     constructor Create(AResolver: TInterfaceResolver;
       const AInterfaces: array of PRttiInfo;
       AOwnsResolver: Boolean = False);
     destructor Destroy; override;
+    /// <summary>Validates AResolver and interface GUIDs, then registers transient mirroring factories in Ctx.Services.</summary>
     procedure Apply(const Ctx: IContext); override;
   end;
 
-  { Reverse bridge: expose the Oasis registry as a mORMot TInterfaceResolver,
-    so mORMot-side DI graphs (TInjectableObject published properties,
-    TInterfaceResolverInjected.InjectResolver composition) can consume
-    Oasis fiber-registered services.
-
-    Contract note: Implements maps to registry Has - a pure EXISTENCE probe
-    that never builds; TryResolve maps to Resolve, which builds factories and
-    propagates EOasisServiceFactoryError for a nil-returning or raising
-    factory. A registered-but-failing service can therefore answer
-    Implements=True while TryResolve does not succeed - existence is not
-    resolvability, callers must not treat Implements as a resolve guarantee.
-
-    GUID and concurrency contract: Implements and TryResolve validate
-    aInterface (non-nil, rkInterface, ifHasGuid, non-nil and non-zero GUID;
-    IInterface is allowed) and return False on invalid type info or when the
-    registry returns nil. Calling this resolver concurrently with Oasis host
-    unload/teardown violates the host contract; when composed into mORMot2
-    TServiceContainer or TInterfaceResolverInjected (which are NOT
-    thread-safe), callers must serialize concurrent access externally. }
+  /// <summary>
+  /// Reverse bridge exposing an Oasis IServiceRegistry as a mORMot2
+  /// TInterfaceResolver for mORMot2 DI graphs. Implements maps to registry Has
+  /// (existence probe; never builds), whereas TryResolve maps to Resolve
+  /// (builds factories and propagates EOasisServiceFactoryError); callers must
+  /// not treat Implements=True as a resolve guarantee. Both methods validate
+  /// aInterface (non-nil, rkInterface, ifHasGuid, non-nil non-zero GUID;
+  /// IInterface allowed). Concurrent use with host unload violates the host
+  /// contract; synchronize externally when composed into non-thread-safe
+  /// mORMot2 containers.
+  /// </summary>
   TOasisResolver = class(TInterfaceResolver)
   strict private
     FRegistry: IServiceRegistry;
   public
+    /// <summary>Creates a resolver backed by ARegistry.</summary>
     constructor Create(const ARegistry: IServiceRegistry);
+    /// <summary>Resolves aInterface from Oasis and converts to the requested interface entry via QueryInterface; returns False on invalid RTTI or nil result.</summary>
     function TryResolve(aInterface: PRttiInfo; out Obj): Boolean; override;
+    /// <summary>Checks whether aInterface is registered in Oasis without triggering factory builds.</summary>
     function Implements(aInterface: PRttiInfo): Boolean; override;
   end;
 

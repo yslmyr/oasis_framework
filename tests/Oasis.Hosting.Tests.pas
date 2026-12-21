@@ -142,6 +142,12 @@ type
 
     [Test]
     procedure Host_Empty_And_Throwing_PluginName_Defenses;
+
+    [Test]
+    procedure InProcLoader_Register_EmptyOrWhitespaceName_Raises;
+
+    [Test]
+    procedure PumpMainThread_Isolates_Host_Reconcile_Exception_And_Aggregates;
   end;
 
 implementation
@@ -3313,6 +3319,227 @@ begin
     Host.Shutdown;
   finally
     Host.Free;
+  end;
+end;
+
+type
+  TBadUnloadNoOpPlugin = class(TOasisPlugin)
+  public
+    constructor Create(const AName: string);
+    procedure Apply(const Ctx: IContext); override;
+  end;
+
+  TBadUnloadPluginLoader = class(TInterfacedObject, IPluginLoader)
+  strict private
+    FErrorMsg: string;
+  public
+    constructor Create(const AErrorMsg: string);
+    function  Kind: string;
+    function  Load(const ASource: string): TPluginFactory;
+    procedure Unload(const AFactory: TPluginFactory);
+  end;
+
+  TUnloadOtherOnApplyPlugin = class(TOasisPlugin)
+  strict private
+    FHost: THost;
+    FTargetName: string;
+  public
+    constructor Create(const AName: string; AHost: THost; const ATargetName: string);
+    procedure Apply(const Ctx: IContext); override;
+  end;
+
+  TAppExceptionCapture = class
+  public
+    Count: Integer;
+    ExcClass: TClass;
+    ExcMsg: string;
+    procedure Handle(Sender: TObject);
+  end;
+
+constructor TBadUnloadNoOpPlugin.Create(const AName: string);
+begin
+  inherited Create(AName);
+end;
+
+procedure TBadUnloadNoOpPlugin.Apply(const Ctx: IContext);
+begin
+end;
+
+constructor TBadUnloadPluginLoader.Create(const AErrorMsg: string);
+begin
+  inherited Create;
+  FErrorMsg := AErrorMsg;
+end;
+
+function TBadUnloadPluginLoader.Kind: string;
+begin
+  Result := 'badunload';
+end;
+
+function TBadUnloadPluginLoader.Load(const ASource: string): TPluginFactory;
+var
+  LName: string;
+begin
+  LName := ASource;
+  Result := function: IPlugin
+            begin
+              Result := TBadUnloadNoOpPlugin.Create(LName);
+            end;
+end;
+
+procedure TBadUnloadPluginLoader.Unload(const AFactory: TPluginFactory);
+begin
+  raise EOasisLoaderError.Create(FErrorMsg);
+end;
+
+constructor TUnloadOtherOnApplyPlugin.Create(const AName: string;
+  AHost: THost; const ATargetName: string);
+begin
+  inherited Create(AName);
+  FHost := AHost;
+  FTargetName := ATargetName;
+  AddInject(IGreeter);
+end;
+
+procedure TUnloadOtherOnApplyPlugin.Apply(const Ctx: IContext);
+begin
+  FHost.Unload(FTargetName);
+end;
+
+procedure TAppExceptionCapture.Handle(Sender: TObject);
+begin
+  Inc(Count);
+  if ExceptObject <> nil then
+  begin
+    ExcClass := ExceptObject.ClassType;
+    if ExceptObject is Exception then
+      ExcMsg := Exception(ExceptObject).Message
+    else
+      ExcMsg := '';
+  end;
+end;
+
+procedure THostTests.InProcLoader_Register_EmptyOrWhitespaceName_Raises;
+var
+  LInProc: TInProcPluginLoader;
+  LLoader: IPluginLoader;
+  LFactory: TPluginFactory;
+begin
+  LInProc := TInProcPluginLoader.Create;
+  LLoader := LInProc;
+  LFactory := function: IPlugin
+              begin
+                Result := TGreeterPlugin.Create;
+              end;
+  try
+    Assert.WillRaise(
+      procedure begin LInProc.Register('', TGreeterPlugin); end,
+      EOasisLoaderError);
+    Assert.WillRaise(
+      procedure begin LInProc.Register('   ', TGreeterPlugin); end,
+      EOasisLoaderError);
+    Assert.WillRaise(
+      procedure begin LInProc.Register(#$09' '#13#10, TGreeterPlugin); end,
+      EOasisLoaderError);
+    Assert.WillRaise(
+      procedure begin LInProc.Register('', LFactory); end,
+      EOasisLoaderError);
+    Assert.WillRaise(
+      procedure begin LInProc.Register('   ', LFactory); end,
+      EOasisLoaderError);
+    Assert.WillRaise(
+      procedure begin LInProc.Register(#$09' '#13#10, LFactory); end,
+      EOasisLoaderError);
+  finally
+    { Break Delphi shared $ActRec self-reference cycle before exiting. }
+    LFactory := nil;
+    LLoader := nil;
+  end;
+end;
+
+procedure THostTests.PumpMainThread_Isolates_Host_Reconcile_Exception_And_Aggregates;
+var
+  LHost1, LHost2: THost;
+  LTrace2: TList<string>;
+  LCapture: TAppExceptionCapture;
+  LOldHandler: procedure(Sender: TObject) of object;
+  LThread: TThread;
+  LBgErr: string;
+begin
+  LHost1 := nil;
+  LHost2 := nil;
+  LTrace2 := TList<string>.Create;
+  LCapture := TAppExceptionCapture.Create;
+  LOldHandler := ApplicationHandleException;
+  try
+    LHost1 := THost.Create;
+    LHost2 := THost.Create;
+
+    LHost1.Use(TBadUnloadPluginLoader.Create('unload-boom-1'));
+    LHost1.Mount('badunload:target');
+    LHost1.Mount(TUnloadOtherOnApplyPlugin.Create('trigger', LHost1, 'target'));
+    LHost1.Start;
+
+    LHost2.Mount(TConsumerPlugin.Create(LTrace2));
+    LHost2.Start;
+
+    Assert.AreEqual(fsActive, LHost1.PluginState('target'));
+    Assert.AreEqual(fsPending, LHost1.PluginState('trigger'));
+    Assert.AreEqual(fsPending, LHost2.PluginState('consumer'));
+
+    ApplicationHandleException := LCapture.Handle;
+    LBgErr := '';
+    LThread := TThread.CreateAnonymousThread(
+      procedure
+      begin
+        try
+          LHost1.Root.Services.Register(IGreeter, TGreeterImpl.Create);
+          LHost2.Root.Services.Register(IGreeter, TGreeterImpl.Create);
+        except
+          on E: Exception do
+            LBgErr := E.ClassName + ': ' + E.Message;
+        end;
+      end);
+    LThread.FreeOnTerminate := False;
+    try
+      LThread.Start;
+    except
+      LThread.Free;
+      LThread := nil;
+      raise;
+    end;
+    JoinAndFreeThread(LThread, 'PumpMainThread_Isolates_Host_Reconcile_Exception');
+    Assert.AreEqual('', LBgErr);
+
+    CheckSynchronize;
+
+    Assert.AreEqual(fsDisposed, LHost1.PluginState('target'));
+    Assert.AreEqual(fsActive, LHost1.PluginState('trigger'));
+    Assert.AreEqual(fsActive, LHost2.PluginState('consumer'));
+    Assert.AreEqual<Integer>(1, Integer(LTrace2.Count));
+    Assert.AreEqual('Hello, Delphi', LTrace2[0]);
+
+    Assert.AreEqual<Integer>(1, LCapture.Count);
+    Assert.IsTrue(LCapture.ExcClass = EOasisError,
+      'Expected EOasisError from PumpMainThread');
+    Assert.IsTrue(LCapture.ExcMsg.StartsWith('Host reconcile errors: '),
+      'Unexpected message: ' + LCapture.ExcMsg);
+    Assert.IsTrue(LCapture.ExcMsg.Contains('unload-boom-1'),
+      'Expected host1 error in message: ' + LCapture.ExcMsg);
+  finally
+    ApplicationHandleException := LOldHandler;
+    if LHost2 <> nil then
+    begin
+      LHost2.Shutdown;
+      LHost2.Free;
+    end;
+    if LHost1 <> nil then
+    begin
+      LHost1.Shutdown;
+      LHost1.Free;
+    end;
+    LCapture.Free;
+    LTrace2.Free;
   end;
 end;
 

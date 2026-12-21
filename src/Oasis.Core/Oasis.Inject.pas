@@ -16,35 +16,38 @@ interface
 
 uses
   System.SysUtils, System.TypInfo, System.Rtti, System.Generics.Collections,
-  Oasis.Types, Oasis.Errors, Oasis.Services, Oasis.Spin;
+  Oasis.Errors, Oasis.Services, Oasis.Spin;
 
 type
-  { Marks an interface-typed field for dependency injection. The service GUID
-    comes from the field's declared interface type. Declaration errors
-    (non-interface field / GUID-less interface) surface on the first scan,
-    i.e. at the first Inject call - fail fast. }
+  /// <summary>Marks an interface-typed field for automatic dependency injection from IServiceRegistry.</summary>
   InjectAttribute = class(TCustomAttribute);
 
-  { Typed pull helpers for closure plugins and non-field injection styles.
-    T must be an interface type. }
+  /// <summary>Typed pull helpers for resolving interface services from IServiceRegistry (T must be an interface with a GUID).</summary>
   TOasisDI = record
+    /// <summary>Resolves service T from ARegistry, raising EOasisServiceNotFound if unavailable.</summary>
     class function Need<T>(const ARegistry: IServiceRegistry): T; static;
+    /// <summary>Attempts to resolve service T from ARegistry, returning False when missing or incompatible.</summary>
     class function TryNeed<T>(const ARegistry: IServiceRegistry;
       out AService: T): Boolean; static;
   end;
 
-  { Scans [Inject] fields once per class (cached), fills them from the
-    registry, and clears them on teardown. Cache entries are invalidated on
-    runtime BPL unload via AddModuleUnloadProc. }
+  /// <summary>Caches [Inject] field metadata per class (invalidated on BPL unload), populates fields, and clears them on teardown.</summary>
   TOasisInjector = class
   public
+    /// <summary>Resolves and writes all [Inject] fields on APlugin from ARegistry, rolling back prior writes on failure.</summary>
     class procedure Populate(APlugin: TObject;
       const ARegistry: IServiceRegistry); static;
+    /// <summary>Nils all cached [Inject] fields on APlugin.</summary>
     class procedure Clear(APlugin: TObject); static;
+    /// <summary>Returns the declared service GUIDs of [Inject] fields on APluginClass.</summary>
     class function  FieldGuids(APluginClass: TClass): TArray<TGUID>; static;
+    /// <summary>Removes all cached field metadata belonging to module handle AModule.</summary>
     class procedure InvalidateModule(AModule: NativeInt); static;
+    /// <summary>Removes cached field metadata for AClass.</summary>
     class procedure InvalidateClass(AClass: TClass); static;
+    /// <summary>Returns True if AClass currently has a cached [Inject] scan entry.</summary>
     class function  IsCached(AClass: TClass): Boolean; static;
+    /// <summary>Returns the number of classes currently in the [Inject] metadata cache.</summary>
     class function  CacheCount: Integer; static;
   end;
 

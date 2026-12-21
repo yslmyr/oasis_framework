@@ -34,32 +34,40 @@
 interface
 
 uses
-  System.SysUtils, System.Classes,
+  System.SysUtils,
   Oasis.Context, Oasis.Plugin;
 
 type
+  /// <summary>Marshals closures from background threads onto the main/UI thread.</summary>
   IUIInvoker = interface
     ['{99999999-0000-0000-0000-000000000009}']
-    { Run AProc on the main thread asynchronously (returns immediately from
-      worker threads; executes synchronously inline on the main thread).
-      Raises EOasisError if AProc is nil. Pending closures do not auto-cancel. }
+    /// <summary>
+    /// Run AProc on the main thread asynchronously (returns immediately from
+    /// worker threads; executes synchronously inline on the main thread).
+    /// Raises EOasisError if AProc is nil. Pending closures do not auto-cancel.
+    /// </summary>
     procedure Queue(AProc: TProc);
-    { Run AProc on the main thread and block until it completes.
-      Raises EOasisError if AProc is nil. Never call while the main thread
-      blocks in TAsyncEventBus.Parallel / SerialAsync (deadlock). }
+    /// <summary>
+    /// Run AProc on the main thread and block until it completes.
+    /// Raises EOasisError if AProc is nil. Never call while the main thread
+    /// blocks in TAsyncEventBus.Parallel / SerialAsync (deadlock).
+    /// </summary>
     procedure Sync(AProc: TProc);
   end;
 
+  /// <summary>Plugin that registers the default RTL-based IUIInvoker service.</summary>
   TUIInvokerPlugin = class(TOasisPlugin)
   public
+    /// <summary>Creates the 'ui-invoker' plugin.</summary>
     constructor Create;
+    /// <summary>Registers TUIInvokerImpl as IUIInvoker on Ctx.Services.</summary>
     procedure Apply(const Ctx: IContext); override;
   end;
 
 implementation
 
 uses
-  Oasis.Errors;
+  System.Classes, Oasis.Errors;
 type
   TUIInvokerImpl = class(TInterfacedObject, IUIInvoker)
   public

@@ -23,34 +23,36 @@ uses
   Oasis.Types, Oasis.Errors, Oasis.Effects, Oasis.Spin;
 
 type
+  /// <summary>Hierarchical copy-on-write event bus supporting Emit, Serial, Waterfall, Bail, and typed TValue dispatch.</summary>
   IEventBus = interface
     ['{C3D4E5F6-A7B8-4C9D-0E1F-2A3B4C5D6E7F}']
-    function On(const AEvent: TEventKey; AHandler: TEventHandler): TDisposer; overload;
+    /// <summary>Registers an Emit/Serial listener; returns an idempotent disposer bound to the active owner scope.</summary>
+    function On(const AEvent: TEventKey; AHandler: TEventHandler): TDisposer;
+    /// <summary>Registers a Waterfall middleware listener; returns an idempotent disposer bound to the active owner scope.</summary>
     function OnWaterfall(const AEvent: TEventKey;
-                         AHandler: TWaterfallHandler): TDisposer; overload;
+                         AHandler: TWaterfallHandler): TDisposer;
+    /// <summary>Registers a Bail listener; returns an idempotent disposer bound to the active owner scope.</summary>
     function OnBail(const AEvent: TEventKey;
-                    AHandler: TBailHandler): TDisposer; overload;
+                    AHandler: TBailHandler): TDisposer;
+    /// <summary>Registers a typed TValue listener; returns an idempotent disposer bound to the active owner scope.</summary>
     function OnValue(const AEvent: TEventKey;
-                     AHandler: TValueHandler): TDisposer; overload;
+                     AHandler: TValueHandler): TDisposer;
 
+    /// <summary>Synchronously invokes matching listeners in registration order, bubbles to the parent bus, and aggregates errors into EOasisEventError.</summary>
+    /// <remarks>In-flight snapshot semantics (P3-1): captures an immutable listener array snapshot at entry and iterates lock-free. Listeners added or removed during dispatch do not affect the current Emit call; changes take effect on subsequent dispatches. Serial, EmitValue, Bail, and Waterfall share this snapshot behavior.</remarks>
     procedure Emit(const AEvent: TEventKey; const AArgs: array of const);
+    /// <summary>Synchronous alias of Emit retained for API parity with Cordis.</summary>
     procedure Serial(const AEvent: TEventKey; const AArgs: array of const);
-    { Returns True if the chain reached the end (no veto); False if short-circuited. }
+    /// <summary>Runs Waterfall middleware listeners against an in-flight snapshot; returns True if the chain reached the end or False if short-circuited.</summary>
     function  Waterfall(const AEvent: TEventKey; const AArgs: array of const): Boolean;
-    { bail: run bail listeners in registration order with per-listener fault
-      isolation; the first TRUTHY result (OasisIsTruthy) wins, the chain stops
-      and the value is returned. Earlier isolated exceptions are suppressed when
-      a subsequent listener or parent bus returns a truthy value; only when the
-      whole chain yields no truthy result does Bail raise an aggregated
-      EOasisEventError (or return TValue.Empty when no errors occurred). }
+    /// <summary>Runs Bail listeners in registration order with fault isolation; returns the first truthy result (OasisIsTruthy) and stops the chain.</summary>
+    /// <remarks>Earlier isolated exceptions are suppressed if a later listener or parent bus yields a truthy value; otherwise raises aggregated EOasisEventError (or returns TValue.Empty when no errors occurred).</remarks>
     function  Bail(const AEvent: TEventKey; const AArgs: array of const): TValue;
-    { Typed-payload dispatch: invokes OnValue listeners with the payload as a
-      TValue (bridge for the strongly-typed On<TPayload> wrapper). }
+    /// <summary>Dispatches a TValue payload to OnValue listeners using an in-flight snapshot and bubbles to the parent bus.</summary>
     procedure EmitValue(const AEvent: TEventKey; const AValue: TValue);
-    { Remove the listener registered under AToken for AEvent (idempotent). }
+    /// <summary>Removes the listener registered under AToken for AEvent (idempotent).</summary>
     procedure RemoveListener(const AEvent: TEventKey; AToken: Integer);
-    { Reassign the scope that owns auto-unsubscribe cleanups (used by reload to
-      rewire listeners to a fresh scope). }
+    /// <summary>Reassigns the scope owning auto-unsubscribe cleanups (used by reload to rewire listeners to a fresh scope).</summary>
     procedure SetOwnerScope(AScope: IEffectScope);
   end;
 
@@ -108,13 +110,13 @@ type
   public
     constructor Create(AOwner: IEffectScope; AParent: IEventBus);
     destructor Destroy; override;
-    function On(const AEvent: TEventKey; AHandler: TEventHandler): TDisposer; overload;
+    function On(const AEvent: TEventKey; AHandler: TEventHandler): TDisposer;
     function OnWaterfall(const AEvent: TEventKey;
-                         AHandler: TWaterfallHandler): TDisposer; overload;
+                         AHandler: TWaterfallHandler): TDisposer;
     function OnBail(const AEvent: TEventKey;
-                    AHandler: TBailHandler): TDisposer; overload;
+                    AHandler: TBailHandler): TDisposer;
     function OnValue(const AEvent: TEventKey;
-                     AHandler: TValueHandler): TDisposer; overload;
+                     AHandler: TValueHandler): TDisposer;
     procedure Emit(const AEvent: TEventKey; const AArgs: array of const);
     procedure Serial(const AEvent: TEventKey; const AArgs: array of const);
     function  Waterfall(const AEvent: TEventKey; const AArgs: array of const): Boolean;
@@ -122,6 +124,7 @@ type
     procedure EmitValue(const AEvent: TEventKey; const AValue: TValue);
     procedure RemoveListener(const AEvent: TEventKey; AToken: Integer);
     procedure SetOwnerScope(AScope: IEffectScope); virtual;
+    /// <summary>Overrides the owner scope for the calling thread only (used during plugin Apply); nil clears the override.</summary>
     procedure SetThreadOwnerScope(AScope: IEffectScope); virtual;
   end;
 
@@ -473,8 +476,9 @@ var
   LErrors: TOasisErrorBag;
   LMsg: string;
 begin
-  { hot path: copy the array reference out (refcount-bumped dynarray), then
-    iterate lock-free }
+  { In-flight snapshot dispatch (P3-1): copy the immutable dynarray reference
+    out under the lock (refcount bump only), then iterate lock-free. Additions
+    or removals during dispatch affect only future Emit calls, never this one. }
   LArr := SnapshotListeners(AEvent);
   LErrors := Default(TOasisErrorBag);
   for I := 0 to High(LArr) do

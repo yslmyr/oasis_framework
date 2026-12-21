@@ -17,15 +17,22 @@ uses
   Oasis.Types, Oasis.Errors, Oasis.Spin;
 
 type
+  /// <summary>Reversible LIFO scope of cleanup callbacks and retained interface references.</summary>
   IEffectScope = interface
     ['{A1B2C3D4-E5F6-4A7B-8C9D-0E1F2A3B4C5D}']
+    /// <summary>Returns True while this scope has not been disposed.</summary>
     function IsActive: Boolean;
+    /// <summary>Runs AEffect immediately and registers its returned cleanup callback.</summary>
     function Add(AEffect: TEffectFn): TDisposer;
+    /// <summary>Registers ACleanup to run on Dispose (or immediately if already disposed); returns an idempotent early disposer.</summary>
     function AddCleanup(ACleanup: TDisposer): TDisposer;
+    /// <summary>Retains AObj until Dispose releases it without allocating a cleanup closure.</summary>
     procedure AddDisposable(AObj: IInterface);
+    /// <summary>Runs remaining cleanups in LIFO order without holding the lock, aggregating failures into EOasisDisposeError.</summary>
     procedure Dispose;
   end;
 
+  /// <summary>Default thread-safe IEffectScope implementation backed by TOasisSpinLock.</summary>
   TEffectScope = class(TInterfacedObject, IEffectScope)
   private type
     { Refcounted, atomically-claimed cleanup slot so a returned TDisposer can
@@ -46,6 +53,7 @@ type
     constructor Create;
     destructor Destroy; override;
     function IsActive: Boolean;
+    /// <summary>Returns the current count of queued (not yet popped or compacted) entries.</summary>
     function EntryCount: Integer;
     function Add(AEffect: TEffectFn): TDisposer;
     function AddCleanup(ACleanup: TDisposer): TDisposer;
@@ -53,7 +61,7 @@ type
     procedure Dispose;
   end;
 
-{ Wrap an arbitrary cleanup closure into a thread-safe, idempotent TDisposer. }
+/// <summary>Wraps an arbitrary cleanup closure into a thread-safe, idempotent TDisposer.</summary>
 function OasisMakeDisposer(ACleanup: TDisposer): TDisposer;
 
 implementation
@@ -67,7 +75,7 @@ type
     FClaimed: Integer;
     FCleanup: TDisposer;
   public
-    constructor Create(ACleanup: TDisposer);
+    constructor Create(const ACleanup: TDisposer);
     function TryClaim(out ACleanup: TDisposer): Boolean;
     function IsClaimed: Boolean;
   end;
@@ -103,7 +111,7 @@ end;
 
 { TEffectEntry }
 
-constructor TEffectEntry.Create(ACleanup: TDisposer);
+constructor TEffectEntry.Create(const ACleanup: TDisposer);
 begin
   inherited Create;
   FCleanup := ACleanup;

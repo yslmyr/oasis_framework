@@ -9,46 +9,57 @@ uses
   System.SysUtils;
 
 type
+  /// <summary>Base exception type for all Oasis framework errors.</summary>
   EOasisError = class(Exception);
 
+  /// <summary>Raised when a required service GUID is not found in the registry chain.</summary>
   EOasisServiceNotFound = class(EOasisError);
-  { Base for aggregated multi-failure errors (dispose / event dispatch). }
+
+  /// <summary>Base class for aggregated multi-failure errors storing formatted message strings.</summary>
   EOasisAggregateError = class abstract (EOasisError)
   strict private
     FMessages: TArray<string>;
   protected
     constructor Create(const AIntro: string; const AMessages: TArray<string>);
   public
+    /// <summary>Individual failure messages captured during the aggregated operation.</summary>
     property Messages: TArray<string> read FMessages;
   end;
 
+  /// <summary>Aggregated error raised when one or more disposers fail during scope teardown.</summary>
   EOasisDisposeError = class(EOasisAggregateError)
   public
     constructor Create(const AMessages: TArray<string>);
   end;
 
+  /// <summary>Aggregated error raised when one or more event listeners fail during dispatch.</summary>
   EOasisEventError = class(EOasisAggregateError)
   public
     constructor Create(const AMessages: TArray<string>);
   end;
 
+  /// <summary>Raised when plugin or package loading fails.</summary>
   EOasisLoaderError = class(EOasisError);
 
-  { DI: [Inject] field scan/populate failures (declaration or runtime). }
+  /// <summary>Raised on [Inject] field scan or population failures.</summary>
   EOasisInjectError = class(EOasisError);
-  { DI: service factory raised / circular lazy build / bridge resolve failure. }
+
+  /// <summary>Raised when a service factory fails, returns nil, or triggers circular lazy initialization.</summary>
   EOasisServiceFactoryError = class(EOasisError);
 
-  { Accumulates non-fatal errors across multi-step operations (teardown,
-    event dispatch) while preserving exception class names. }
+  /// <summary>Accumulates non-fatal error messages across multi-step operations while preserving exception class names.</summary>
   TOasisErrorBag = record
   strict private
     FMessages: TArray<string>;
     FCount: Integer;
   public
+    /// <summary>Appends a raw error message to the bag.</summary>
     procedure Add(const AMessage: string); overload;
+    /// <summary>Appends an exception as 'ClassName: Message' if E is non-nil.</summary>
     procedure Add(const E: Exception); overload;
+    /// <summary>Returns True if at least one error has been recorded.</summary>
     function  HasErrors: Boolean;
+    /// <summary>Returns a copy of all recorded error messages.</summary>
     function  ToArray: TArray<string>;
   end;
 

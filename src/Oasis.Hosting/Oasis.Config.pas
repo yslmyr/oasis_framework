@@ -37,33 +37,42 @@ uses
   Oasis.Errors, Oasis.Context, Oasis.Plugin;
 
 type
+  /// <summary>Read-only merged plugin configuration service (case-insensitive plugin and key lookup).</summary>
   IOasisConfig = interface
     ['{88888888-0000-0000-0000-000000000008}']
-    { True when the (merged) plugin section sets "disabled": true. }
+    /// <summary>True when the merged plugin section sets "disabled": true.</summary>
     function  Disabled(const APluginName: string): Boolean;
-    { Per-plugin string value; ADefault when plugin/key is absent. }
+    /// <summary>Per-plugin string value; returns ADefault when plugin or key is absent.</summary>
     function  Value(const APluginName, AKey, ADefault: string): string;
+    /// <summary>Returns True when the plugin section defines AKey.</summary>
     function  HasValue(const APluginName, AKey: string): Boolean;
-    { Typed readers: JSON text is parsed; ADefault when missing/unparseable. }
+    /// <summary>Parses AKey as Integer; returns ADefault when missing or unparseable.</summary>
     function  Int(const APluginName, AKey: string; ADefault: Integer): Integer;
+    /// <summary>Parses AKey as Boolean ('true'/'false'); returns ADefault when missing or unparseable.</summary>
     function  Bool(const APluginName, AKey: string; ADefault: Boolean): Boolean;
+    /// <summary>Parses AKey as invariant Double; returns ADefault when missing or unparseable.</summary>
     function  Float(const APluginName, AKey: string; ADefault: Double): Double;
   end;
 
+  /// <summary>Raised when a configuration file is missing, unreadable, or structurally invalid.</summary>
   EOasisConfigError = class(EOasisError);
 
-  { Config provider plugin. Mount it like any plugin BEFORE the consumers; its
-    IOasisConfig service then satisfies their Inject. }
+  /// <summary>
+  /// Config provider plugin. Mount before consumers so IOasisConfig satisfies their Inject.
+  /// </summary>
   TJsonConfigPlugin = class(TOasisPlugin)
   strict private
     FPath: string;
     FEnv: string;
   public
-    { AEnv = '' loads the base layer only; a non-empty AEnv merges that env
-      layer ON TOP (see the override semantics above). AName customizes the
-      plugin name (defaults to 'json-config' when omitted or empty). }
+    /// <summary>
+    /// AEnv = '' loads the base layer only; a non-empty AEnv merges that env
+    /// layer ON TOP. AName customizes the plugin name (defaults to 'json-config'
+    /// when omitted or empty).
+    /// </summary>
     constructor Create(const APath: string; const AEnv: string = '';
       const AName: string = 'json-config');
+    /// <summary>Parses APath (and optional AEnv override layer) and registers IOasisConfig on Ctx.Services.</summary>
     procedure Apply(const Ctx: IContext); override;
   end;
 

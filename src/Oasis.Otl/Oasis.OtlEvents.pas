@@ -37,20 +37,27 @@ uses
   Oasis.Context;
 
 type
+  /// <summary>Asynchronous event listener executed on the OmniThreadLibrary thread pool.</summary>
   TAsyncEventHandler = reference to procedure(const AArgs: array of const);
 
+  /// <summary>Event bus extending IEventBus with OTL-backed asynchronous dispatch.</summary>
   IAsyncEventBus = interface(IEventBus)
     ['{1A2B3C4D-5E6F-4A7B-8C9D-0F1E2A3B4C5E}']
+    /// <summary>Subscribes AHandler for AEvent and returns an idempotent disposer tied to the current owner scope.</summary>
     function OnAsync(const AEvent: TEventKey; AHandler: TAsyncEventHandler): TDisposer;
-    { Run all async listeners for AEvent concurrently on the OTL thread pool,
-      block until all complete, return the number run. A listener raising does
-      not stop the others; failures aggregate into EOasisEventError. }
+    /// <summary>
+    /// Run all async listeners for AEvent concurrently on the OTL thread pool,
+    /// block until all complete, return the number run. A listener raising does
+    /// not stop the others; failures aggregate into EOasisEventError.
+    /// </summary>
     function Parallel(const AEvent: TEventKey; const AArgs: array of const): Integer;
-    { Run async listeners sequentially (each on a pool thread), block, return count. }
+    /// <summary>Run async listeners sequentially (each on a pool thread), block, return count.</summary>
     function SerialAsync(const AEvent: TEventKey; const AArgs: array of const): Integer;
+    /// <summary>Removes the async listener registered under AEvent with AToken; missing tokens are a safe no-op.</summary>
     procedure RemoveAsyncListener(const AEvent: TEventKey; AToken: Integer);
   end;
 
+  /// <summary>Copy-on-write async event bus backed by OmniThreadLibrary futures.</summary>
   TAsyncEventBus = class(TEventBus, IEventBus, IAsyncEventBus)
   strict private type
     TAsyncListener = record
@@ -70,41 +77,53 @@ type
     function AppendAsync(const AEvent: TEventKey;
       const AListener: TAsyncListener; out AOwner: IEffectScope): Integer;
     function SnapshotAsync(const AEvent: TEventKey): TAsyncListenerArray;
-    function MakeFuture(AHandler: TAsyncEventHandler;
+    function MakeFuture(const AHandler: TAsyncEventHandler;
       const AArgs: TArray<TVarRec>): IOmniFuture<string>;
   public
+    /// <summary>Creates an async event bus owned by AOwner with optional parent bus AParent (BubbleAsync defaults to False).</summary>
     constructor Create(AOwner: IEffectScope; AParent: IEventBus);
     destructor Destroy; override;
+    /// <summary>Updates the default owner scope for both synchronous and asynchronous registrations.</summary>
     procedure SetOwnerScope(AScope: IEffectScope); override;
+    /// <summary>Sets or clears the per-thread owner scope override for both sync and async registrations.</summary>
     procedure SetThreadOwnerScope(AScope: IEffectScope); override;
+    /// <summary>Registers an async listener; raises EOasisError when AHandler is nil.</summary>
     function OnAsync(const AEvent: TEventKey; AHandler: TAsyncEventHandler): TDisposer;
+    /// <summary>Runs all async listeners for AEvent concurrently on the OTL pool and blocks until completion.</summary>
     function Parallel(const AEvent: TEventKey; const AArgs: array of const): Integer;
+    /// <summary>Runs all async listeners for AEvent sequentially on the OTL pool and blocks until completion.</summary>
     function SerialAsync(const AEvent: TEventKey; const AArgs: array of const): Integer;
+    /// <summary>Removes an async listener by event key and token.</summary>
     procedure RemoveAsyncListener(const AEvent: TEventKey; AToken: Integer);
+    /// <summary>When True, Parallel and SerialAsync bubble to an IAsyncEventBus parent and aggregate counts and errors (defaults to False).</summary>
     property BubbleAsync: Boolean read FBubbleAsync write FBubbleAsync;
   end;
 
-{ Shallow-copy an open-array 'array of const' into a capture-friendly dynamic
-  array (open arrays cannot be captured by anonymous methods).
-
-  SHALLOW-COPY CONTRACT:
-  - Each TVarRec is copied verbatim; no referenced value or managed payload
-    (vtString, vtPChar, vtPWideChar, vtAnsiString, vtUnicodeString,
-    vtWideString, vtExtended, vtInt64, vtCurrency, vtObject, vtInterface,
-    vtVariant, vtClass, etc.) is cloned, retained (no AddRef/CopyRecord), or
-    owned by the returned array.
-  - The caller MUST keep all referenced data, buffers, objects, and interfaces
-    alive until every consumer finishes reading the returned array. For
-    concurrent readers (e.g. Parallel), referenced data must also remain
-    unmutated / thread-safe for the full dispatch duration.
-  - Do NOT return or store the copied array past the caller's lifetime; for
-    Parallel/SerialAsync this contract holds because both block until all
-    worker futures have completed before returning. }
+/// <summary>
+/// Shallow-copy an open-array 'array of const' into a capture-friendly dynamic
+/// array (open arrays cannot be captured by anonymous methods).
+///
+/// SHALLOW-COPY CONTRACT:
+/// - Each TVarRec is copied verbatim; no referenced value or managed payload
+///   (vtString, vtPChar, vtPWideChar, vtAnsiString, vtUnicodeString,
+///   vtWideString, vtExtended, vtInt64, vtCurrency, vtObject, vtInterface,
+///   vtVariant, vtClass, etc.) is cloned, retained (no AddRef/CopyRecord), or
+///   owned by the returned array.
+/// - The caller MUST keep all referenced data, buffers, objects, and interfaces
+///   alive until every consumer finishes reading the returned array. For
+///   concurrent readers (e.g. Parallel), referenced data must also remain
+///   unmutated / thread-safe for the full dispatch duration.
+/// - Do NOT return or store the copied array past the caller's lifetime; for
+///   Parallel/SerialAsync this contract holds because both block until all
+///   worker futures have completed before returning.
+/// </summary>
 function OasisCopyArgs(const A: array of const): TArray<TVarRec>;
 
-{ Install TAsyncEventBus as the default event bus for all subsequently created
-  TContext instances (including forks). Call once at program start, before any
-  context is created; afterwards Supports(Ctx.Events, IAsyncEventBus) is True. }
+/// <summary>
+/// Install TAsyncEventBus as the default event bus for all subsequently created
+/// TContext instances (including forks). Call once at program start, before any
+/// context is created; afterwards Supports(Ctx.Events, IAsyncEventBus) is True.
+/// </summary>
 procedure OasisRegisterAsyncEventBus;
 
 implementation
@@ -224,7 +243,7 @@ begin
   end;
 end;
 
-function TAsyncEventBus.MakeFuture(AHandler: TAsyncEventHandler;
+function TAsyncEventBus.MakeFuture(const AHandler: TAsyncEventHandler;
   const AArgs: TArray<TVarRec>): IOmniFuture<string>;
 begin
   { AHandler/AArgs are value-captured (parameters): each future closes over its

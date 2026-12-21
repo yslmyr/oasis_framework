@@ -33,73 +33,75 @@ uses
 type
   IContext = interface;   // forward: IPlugin.Apply references IContext
 
+  /// <summary>Observer callback invoked when a plugin Apply or teardown raises under fault isolation.</summary>
   TPluginFailedEvent = reference to procedure(const APluginName: string;
                                               const AMessage: string);
 
+  /// <summary>Contract implemented by class-based Oasis plugins mounted on an IContext.</summary>
   IPlugin = interface
     ['{E5F6A7B8-C9D0-4E1F-2A3B-4C5D6E7F8091}']
+    /// <summary>Returns the logical plugin name.</summary>
     function PluginName: string;
+    /// <summary>Returns the GUIDs of services required before Apply runs.</summary>
     function Inject: TArray<TGUID>;
+    /// <summary>Registers the plugin's services, listeners, and side effects against Ctx.</summary>
     procedure Apply(const Ctx: IContext);
   end;
 
+  /// <summary>Central runtime context owning services, events, effects, child forks, and mounted plugin fibers.</summary>
   IContext = interface
     ['{D4E5F6A7-B8C9-4D0E-1F2A-3B4C5D6E7F80}']
+    /// <summary>Returns the parent context for forks, or nil for a root context.</summary>
     function  Parent: IContext;
+    /// <summary>Returns the context name.</summary>
     function  Name: string;
+    /// <summary>Returns True while this context has not been disposed.</summary>
     function  IsActive: Boolean;
 
-    { The active effect scope: the fiber of the plugin currently being applied,
-      else this context's own scope. }
+    /// <summary>Returns the active effect scope: the current plugin fiber during Apply on the owner thread, otherwise the context scope.</summary>
     function  Effects: IEffectScope;
+    /// <summary>Returns the hierarchical service registry.</summary>
     function  Services: IServiceRegistry;
+    /// <summary>Returns the hierarchical event bus.</summary>
     function  Events: IEventBus;
 
+    /// <summary>Registers AEffect on the active effect scope.</summary>
     procedure Effect(AEffect: TEffectFn);
 
-    { Mount a class plugin on this (shared) context under a fresh fiber.
-      Note: mounts issued during full Reload's teardown-drain phase are
-      suppressed (bounded single-pass drain, no infinite remount loop). }
+    /// <summary>Mounts a class plugin under a fresh fiber; suppressed during full Reload's teardown-drain phase.</summary>
     procedure Plugin(APlugin: IPlugin); overload;
-    { Mount a closure plugin (no deps, no name metadata). }
+    /// <summary>Mounts a closure plugin under a fresh fiber with no declared dependencies.</summary>
     procedure Plugin(const AName: string; AFn: TProc<IContext>); overload;
-    { Mount a closure plugin that returns a top-level disposer (Cordis style). }
+    /// <summary>Mounts a closure plugin that returns a top-level cleanup disposer (Cordis style).</summary>
     procedure Plugin(const AName: string; AFn: TFunc<IContext, TDisposer>); overload;
 
-    { Isolated sub-context: own services/events/effects, resolves up the chain. }
+    /// <summary>Creates an isolated child context with its own services, events, and effects chained to this context.</summary>
     function  Fork(const AName: string = ''): IContext;
 
+    /// <summary>Disposes child contexts, plugin fibers, and context effects in reverse order (idempotent; owner thread only).</summary>
     procedure Dispose;
-    { Tear down all plugin side-effects (effects + event listeners) and re-run
-      every mounted plugin's Apply. Services are overwritten on re-register. }
+    /// <summary>Tears down all plugin and context side effects and re-runs every mounted plugin's Apply.</summary>
     procedure Reload; overload;
-    { Tear down ONE plugin's side-effects and re-run its Apply. Returns False if
-      no mounted plugin has that name. }
+    /// <summary>Tears down one plugin's side effects and re-runs its Apply; returns False if not found or already unloading.</summary>
     function  Reload(const AName: string): Boolean; overload;
-    { Unmount ONE plugin: dispose its fiber (effects + listeners + services) and
-      drop it. Returns False if no mounted plugin has that name. }
+    /// <summary>Unmounts one plugin by disposing its fiber; returns False if not found or already unloading.</summary>
     function  Unload(const AName: string): Boolean;
 
-    { Fault-visibility hook: fired when a plugin's Apply raises (after the fiber
-      rollback; the exception itself stays swallowed - fault isolation). The Host
-      installs this to record FailedPlugins and emit its failure event. }
+    /// <summary>Installs the fault-visibility hook notified after a plugin failure rollback.</summary>
     procedure SetOnPluginFailed(AHandler: TPluginFailedEvent);
 
-    { Fiber state machine (Cordis): the lifecycle state of the named plugin.
-      fsLoading/fsActive/fsUnloading/fsFailed for mounted plugins; fsDisposed for
-      unknown or removed names. (fsPending is Host-level: a plugin waiting for
-      its dependencies is not mounted yet - THost.PluginState covers it.) }
+    /// <summary>Returns the lifecycle state of the named plugin fiber, or fsDisposed when unknown or removed.</summary>
     function  PluginState(const AName: string): TFiberState;
   end;
 
+  /// <summary>Factory hook used by TContext to construct event buses (e.g. OTL-backed implementations).</summary>
   TEventBusFactory = reference to function(AOwner: IEffectScope;
                                            AParent: IEventBus): IEventBus;
 
-  { Optional hook invoked before APlugin.Apply when mounting an IPlugin class
-    instance (e.g., [Inject] field population & cleanup registered by
-    Oasis.Inject). Keeps Oasis.Context decoupled from concrete DI strategies. }
+  /// <summary>Optional hook invoked before APlugin.Apply when mounting an IPlugin class instance (e.g. [Inject] field activation).</summary>
   IPluginActivator = interface
     ['{7F8E9D0C-1B2A-4F3E-8D9C-0A1B2C3D4E5F}']
+    /// <summary>Prepares APluginObj (such as populating [Inject] fields and registering cleanup) before Apply runs.</summary>
     procedure Activate(APluginObj: TObject; const Ctx: IContext);
   end;
 
@@ -129,15 +131,20 @@ type
     procedure DetachChild(const AChild: IContext);
     procedure DisposeInternal(ACheckThread: Boolean);
     function  FindPluginByFiber(const AFiber: IEffectScope): Integer;
-    procedure MountUnderFreshFiber(const AName: string; AApply: TProc<IContext>;
-                                   AReturned: TFunc<IContext, TDisposer>;
+    procedure MountUnderFreshFiber(const AName: string;
+                                   const AApply: TProc<IContext>;
+                                   const AReturned: TFunc<IContext, TDisposer>;
                                    AInsertAt: Integer = -1);
-    function  CreateEventBus(AParent: IEventBus): IEventBus;
+    function  CreateEventBus(const AParent: IEventBus): IEventBus;
   public
     constructor Create(const AName: string; AParent: IContext = nil);
+    /// <summary>Returns the process-wide custom event bus factory, or nil if using TEventBus.</summary>
     class function  EventBusFactory: TEventBusFactory; static;
+    /// <summary>Sets or clears the process-wide event bus factory (thread-safe).</summary>
     class procedure SetEventBusFactory(AFactory: TEventBusFactory); static;
+    /// <summary>Returns the process-wide plugin activator hook, or nil if unset.</summary>
     class function  PluginActivator: IPluginActivator; static;
+    /// <summary>Sets or clears the process-wide plugin activator hook (thread-safe).</summary>
     class procedure SetPluginActivator(const AActivator: IPluginActivator); static;
     destructor Destroy; override;
     function  Parent: IContext;
@@ -152,6 +159,7 @@ type
     procedure Plugin(const AName: string; AFn: TFunc<IContext, TDisposer>); overload;
     function  Fork(const AName: string = ''): IContext;
     procedure Dispose;
+    /// <summary>Disposes this context and child TContexts without enforcing the owner-thread check (used by destructor/teardown paths).</summary>
     procedure DisposeUnchecked;
     procedure Reload; overload;
     function  Reload(const AName: string): Boolean; overload;
@@ -161,9 +169,6 @@ type
   end;
 
 implementation
-
-uses
-  System.Math;
 
 var
   GGlobalHooksLock: TOasisSpinLock;
@@ -204,7 +209,7 @@ begin
   inherited Destroy;
 end;
 
-function TContext.CreateEventBus(AParent: IEventBus): IEventBus;
+function TContext.CreateEventBus(const AParent: IEventBus): IEventBus;
 var
   LParentBus: IEventBus;
   LFactory: TEventBusFactory;
@@ -334,7 +339,7 @@ begin
 end;
 
 procedure TContext.MountUnderFreshFiber(const AName: string;
-  AApply: TProc<IContext>; AReturned: TFunc<IContext, TDisposer>;
+  const AApply: TProc<IContext>; const AReturned: TFunc<IContext, TDisposer>;
   AInsertAt: Integer);
 var
   LFiber: IEffectScope;

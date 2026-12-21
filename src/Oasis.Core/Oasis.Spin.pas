@@ -24,35 +24,46 @@
 interface
 
 uses
-  System.SysUtils, System.SyncObjs;
+  System.SyncObjs;
 
 type
+  /// <summary>Exclusive, non-reentrant 4-byte spin lock for very short critical sections.</summary>
   TOasisSpinLock = record
   strict private
     FLocked: Integer;
     procedure EnterSpin;
   public
+    /// <summary>Acquires the spin lock; re-entering on the same thread deadlocks.</summary>
     procedure Enter; inline;
+    /// <summary>Releases the spin lock.</summary>
     procedure Leave; inline;
   end;
 
+  /// <summary>Writer-preferring, non-reentrant, non-upgradable 4-byte read-write spin lock.</summary>
+  /// <remarks>Do not call EnterRead recursively on the same thread; a waiting writer holding bit 0 will deadlock against the outer reader.</remarks>
   TOasisRWSpinLock = record
   strict private
     FState: Integer;   { bit 0 = writer gate; bits 1.. = reader count * 2 }
     procedure EnterReadSpin;
     procedure EnterWriteSpin;
   public
+    /// <summary>Acquires a shared read lock; never nest on the same thread.</summary>
     procedure EnterRead; inline;
+    /// <summary>Releases a shared read lock.</summary>
     procedure LeaveRead; inline;
+    /// <summary>Acquires an exclusive write lock, blocking new readers via the writer gate.</summary>
     procedure EnterWrite; inline;
+    /// <summary>Releases the exclusive write lock.</summary>
     procedure LeaveWrite; inline;
   end;
 
 {$IFDEF MSWINDOWS}
 function OasisWinGetCurrentThreadId: Cardinal; stdcall;
   external 'kernel32.dll' name 'GetCurrentThreadId';
+/// <summary>Returns the calling OS thread identifier.</summary>
 function OasisCurrentThreadID: TThreadID; inline;
 {$ELSE}
+/// <summary>Returns the calling OS thread identifier.</summary>
 function OasisCurrentThreadID: TThreadID;
 {$ENDIF}
 
@@ -62,7 +73,7 @@ uses
   {$IFDEF MSWINDOWS}
   Winapi.Windows;
   {$ELSE}
-  System.Classes, Posix.Pthread;
+  System.SysUtils, System.Classes, Posix.Pthread;
   {$ENDIF}
 
 procedure SpinBackoff(var ASpins: Integer);

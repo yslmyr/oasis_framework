@@ -20,46 +20,51 @@ interface
 
 uses
   System.SysUtils, System.Generics.Collections,
-  Oasis.Types, Oasis.Errors, Oasis.Effects, Oasis.Spin;
+  Oasis.Errors, Oasis.Effects, Oasis.Spin;
 
 type
+  /// <summary>Notification fired after a service registration is committed to the registry.</summary>
   TServiceAddedEvent = reference to procedure(const AGUID: TGUID);
+  /// <summary>Notification fired after a service registration is removed from the registry.</summary>
   TServiceRemovedEvent = reference to procedure(const AGUID: TGUID);
 
+  /// <summary>GUID-keyed hierarchical service registry supporting instances, lazy singletons, and transient factories.</summary>
   IServiceRegistry = interface
     ['{B2C3D4E5-F6A7-4B8C-9D0E-1F2A3B4C5D6F}']
+    /// <summary>Registers a concrete service instance for AGUID, shadowing any parent registration.</summary>
     procedure Register(const AGUID: TGUID; AInstance: IInterface);
-    { Register a lazy singleton factory: first Get/Resolve builds and memoizes;
-      Has never triggers a build. Non-EOasisServiceFactoryError exceptions raised
-      by AFactory are wrapped as EOasisServiceFactoryError. Factory closures
-      must NOT capture the registry as IServiceRegistry (refcount cycle) -
-      capture class refs. }
+    /// <summary>Registers a lazy singleton factory built and memoized on first Get/Resolve; Has never triggers a build.</summary>
+    /// <remarks>Non-EOasisServiceFactoryError exceptions are wrapped as EOasisServiceFactoryError. Do not capture the registry interface inside AFactory (refcount cycle).</remarks>
     procedure RegisterFactory(const AGUID: TGUID; AFactory: TFunc<IInterface>);
-    { Register a transient factory: every Get/Resolve builds a fresh instance;
-      instance lifetime = the consumer's interface refcount. Non-EOasisServiceFactoryError
-      exceptions raised by AFactory are wrapped as EOasisServiceFactoryError. }
+    /// <summary>Registers a transient factory that creates a fresh instance on every Get/Resolve.</summary>
+    /// <remarks>Non-EOasisServiceFactoryError exceptions are wrapped as EOasisServiceFactoryError.</remarks>
     procedure RegisterTransient(const AGUID: TGUID; AFactory: TFunc<IInterface>);
-    { Remove the local registration for AGUID. Returns True if it existed (and
-      fires OnServiceRemoved). }
+    /// <summary>Removes the local registration for AGUID; returns True if removed and fires OnServiceRemoved.</summary>
     function  Unregister(const AGUID: TGUID): Boolean;
+    /// <summary>Resolves AGUID across this registry and its parent chain, raising EOasisServiceNotFound if missing.</summary>
     function  Get(const AGUID: TGUID): IInterface;
+    /// <summary>Attempts to resolve AGUID across this registry and its parent chain without raising when absent.</summary>
     function  Resolve(const AGUID: TGUID; out AInstance: IInterface): Boolean;
+    /// <summary>Checks whether AGUID is registered locally or in a parent without invoking factories.</summary>
     function  Has(const AGUID: TGUID): Boolean;
+    /// <summary>Installs the post-registration hook invoked outside the write lock; concurrent calls may arrive out of order relative to map commit order.</summary>
     procedure SetOnServiceAdded(AHandler: TServiceAddedEvent);
+    /// <summary>Installs the post-removal hook invoked outside the write lock; concurrent calls may arrive out of order relative to map commit order.</summary>
     procedure SetOnServiceRemoved(AHandler: TServiceRemovedEvent);
-    { While set, Register attaches an auto-unregister cleanup to the scope (the
-      plugin fiber during Apply), so services vanish when their provider
-      unloads/reloads. SetOwnerScope(nil) detaches. }
+    /// <summary>Assigns the default scope owning auto-unregister cleanups for registrations; nil detaches.</summary>
     procedure SetOwnerScope(AScope: IEffectScope);
   end;
 
+  /// <summary>Registration lifetime strategy for a service entry.</summary>
   TServiceKind = (skInstance, skLazySingleton, skTransient);
 
+  /// <summary>Internal registry entry storing kind, ownership token, instance/memo, and optional factory.</summary>
   TServiceEntry = record
     Kind: TServiceKind;
     Token: UInt64;              { identity for fiber-cleanup "remove if still mine" }
     Instance: IInterface;       { skInstance value / skLazySingleton memo }
     Factory: TFunc<IInterface>; { skLazySingleton / skTransient }
+    /// <summary>Constructs a TServiceEntry with the supplied fields.</summary>
     class function Make(AKind: TServiceKind; AToken: UInt64;
       const AInstance: IInterface; AFactory: TFunc<IInterface>): TServiceEntry; static;
   end;
@@ -94,8 +99,12 @@ type
     FThreadOwners: TDictionary<TThreadID, IEffectScope>;
     FNextToken: UInt64;
     FLiveness: IRegistryLiveness;
+    { Commits under write lock and invokes OnServiceAdded after unlock, so
+      concurrent Register/Unregister calls may deliver OnServiceAdded out of
+      order relative to the actual map mutation order (P3-2); handlers must
+      treat it as a hint and re-check live state via Has/Resolve. }
     procedure RegisterEntry(AKind: TServiceKind; const AGUID: TGUID;
-      const AInstance: IInterface; AFactory: TFunc<IInterface>);
+      const AInstance: IInterface; const AFactory: TFunc<IInterface>);
     procedure RemoveEntryIfToken(const AGUID: TGUID; AToken: UInt64);
   public
     constructor Create(AParent: IServiceRegistry);
@@ -110,6 +119,7 @@ type
     procedure SetOnServiceAdded(AHandler: TServiceAddedEvent);
     procedure SetOnServiceRemoved(AHandler: TServiceRemovedEvent);
     procedure SetOwnerScope(AScope: IEffectScope);
+    /// <summary>Overrides the owner scope for the calling thread only (used during plugin Apply); nil clears the override.</summary>
     procedure SetThreadOwnerScope(AScope: IEffectScope);
   end;
 
@@ -137,7 +147,7 @@ threadvar
   FBuildStack: TBuildStack;
 
 function BuildGuarded(ARegistry: Pointer; const AGUID: TGUID;
-  AFactory: TFunc<IInterface>): IInterface;
+  const AFactory: TFunc<IInterface>): IInterface;
 var
   I: Integer;
 begin
@@ -228,7 +238,7 @@ end;
 
 procedure TServiceRegistry.RegisterEntry(AKind: TServiceKind;
   const AGUID: TGUID; const AInstance: IInterface;
-  AFactory: TFunc<IInterface>);
+  const AFactory: TFunc<IInterface>);
 var
   LAdded: TServiceAddedEvent;
   LOwner: IEffectScope;
@@ -270,6 +280,11 @@ begin
         LLiveness.RemoveEntryIfToken(LGuid, LToken);
       end);
   end;
+  { Invoked AFTER releasing FLock.EnterWrite to avoid re-entrancy deadlocks.
+    Cross-thread out-of-order window (P3-2): concurrent registrations or
+    removals may invoke LAdded/LRemoved in a different order than their writes
+    committed to FMap. Callbacks must re-read current state via Has/Resolve
+    rather than assuming delivery order matches committed state. }
   if Assigned(LAdded) then
     LAdded(AGUID);
 end;

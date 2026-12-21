@@ -3,9 +3,11 @@
 { Oasis framework - phase 3: BPL plugin loader. Implements IPluginLoader
   (Kind = 'bpl') with the same contract as TInProcPluginLoader, so the Host and
   Context are unchanged: Host.Mount('bpl:<path>') routes here. Load() loads the
-  package (and its required runtime packages), resolves the exported
-  OasisCreatePlugin entry, and returns a factory that constructs the IPlugin.
-  Unload() unloads the package. }
+  package (and its required runtime packages), locates the registered factory
+  class (OASIS_BPL_FACTORY_CLASS or ';factory=<ClassName>') via FindClass in the
+  shared rtl.bpl class list, instantiates it via RTTI parameterless constructor
+  to obtain IOasisPluginFactory, and returns a slot-backed TPluginFactory.
+  Unload() detaches the factory slot and unloads the package. }
 
 interface
 
@@ -15,6 +17,7 @@ uses
   Oasis.Types, Oasis.Errors, Oasis.Context, Oasis.Loader, Oasis.BplContract;
 
 type
+  /// <summary>Loads Delphi runtime package (BPL) plugins implementing IOasisPluginFactory.</summary>
   TBplPluginLoader = class(TInterfacedObject, IPluginLoader)
   private type
     IBplFactorySlot = interface
@@ -31,10 +34,15 @@ type
     FLock: TCriticalSection;
     FEntries: TList<TBplEntry>;
   public
+    /// <summary>Creates a BPL plugin loader.</summary>
     constructor Create;
+    /// <summary>Detaches remaining factory slots without unloading packages (BPLs remain resident until process exit unless Unload is called explicitly).</summary>
     destructor Destroy; override;
+    /// <summary>Returns 'bpl'.</summary>
     function  Kind: string;
+    /// <summary>Loads a BPL from '&lt;path&gt;' or '&lt;path&gt;;factory=&lt;ClassName&gt;' and returns a slot-backed plugin factory.</summary>
     function  Load(const ASource: string): TPluginFactory;
+    /// <summary>Detaches the factory slot for AFactory and calls UnloadPackage.</summary>
     procedure Unload(const AFactory: TPluginFactory);
   end;
 
@@ -283,7 +291,7 @@ begin
     LFact._Release;
     LOwnedObj := nil;
   end
-  else if LRef = -1 then
+  else if LRef <= 0 then
     LOwnedObj := LObj
   else
     LOwnedObj := nil;

@@ -28,16 +28,18 @@ uses
   Oasis.Types, Oasis.Errors, Oasis.Events;
 
 type
+  /// <summary>Strongly-typed record wrapper over IEventBus using TValue internally for payload transport.</summary>
   TOasisEvent<TPayload> = record
   strict private
     FName: TEventKey;
   public
+    /// <summary>Creates a typed event descriptor bound to AName.</summary>
     constructor Create(const AName: TEventKey);
-    { The event name (flat namespace; convention 'namespace/action'). }
+    /// <summary>The event name in the flat namespace (convention: 'namespace/action').</summary>
     property Name: TEventKey read FName;
-    { Typed subscribe: the handler receives the payload as TPayload. }
+    /// <summary>Subscribes AHandler to receive payloads converted to TPayload; returns an idempotent unsubscriber.</summary>
     function Subscribe(ABus: IEventBus; AHandler: TProc<TPayload>): TDisposer;
-    { Typed dispatch: delivers APayload to all typed listeners of this event. }
+    /// <summary>Dispatches APayload to all typed listeners of this event on ABus.</summary>
     procedure Emit(ABus: IEventBus; const APayload: TPayload);
   end;
 

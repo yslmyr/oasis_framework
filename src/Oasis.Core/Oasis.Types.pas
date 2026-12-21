@@ -5,50 +5,40 @@
 interface
 
 uses
-  System.SysUtils, System.Rtti;
+  System.Rtti;
 
 type
-  { Cleanup function returned by side-effect registrations. Invoking it again is
-    a no-op (idempotent); the owning scope also invokes it on teardown. }
+  /// <summary>Idempotent cleanup callback returned by side-effect registrations; also invoked by the owning scope on teardown.</summary>
   TDisposer = reference to procedure;
 
-  { Side-effect factory: performs the side effect and returns its cleanup. }
+  /// <summary>Side-effect factory that performs a side effect and returns its cleanup callback.</summary>
   TEffectFn = reference to function: TDisposer;
 
-  { Event name (flat namespace; convention: 'namespace/action'). }
+  /// <summary>Event name in a flat namespace (convention: 'namespace/action').</summary>
   TEventKey = type string;
 
-  { emit / serial listener. }
+  /// <summary>Listener callback for Emit and Serial dispatch.</summary>
   TEventHandler = reference to procedure(const AArgs: array of const);
 
-  { waterfall continuation: call to proceed to the next listener. }
+  /// <summary>Waterfall continuation callback that proceeds to the next listener.</summary>
   TWaterfallNext = reference to procedure(const AArgs: array of const);
 
-  { waterfall listener: receive args + Next. Do not call Next to short-circuit. }
+  /// <summary>Waterfall middleware listener; omit calling ANext to short-circuit the chain.</summary>
   TWaterfallHandler = reference to procedure(const AArgs: array of const;
                                              const ANext: TWaterfallNext);
 
-  { bail listener: returns a value; the first TRUTHY result wins and stops the
-    chain (Cordis 'bail' dispatch). }
+  /// <summary>Bail listener returning a value; the first truthy result wins and stops the chain.</summary>
   TBailHandler = reference to function(const AArgs: array of const): TValue;
 
-  { Lifecycle of one mounted plugin fiber (Cordis state machine).
-    fsPending  - mounted, but a required service is not available yet (Host)
-    fsLoading  - Apply is running
-    fsActive   - Apply completed
-    fsUnloading- teardown (effects/listeners/services) in progress
-    fsFailed   - Apply raised (effects rolled back; entry is kept for queries)
-    fsDisposed - torn down / removed (also the answer for never-mounted names) }
+  /// <summary>Lifecycle state of a mounted plugin fiber (Cordis state machine).</summary>
+  /// <remarks>fsPending is Host-level (waiting for dependencies); fsLoading/fsActive/fsUnloading/fsFailed apply to mounted fibers; fsDisposed covers removed or unknown plugins.</remarks>
   TFiberState = (fsPending, fsLoading, fsActive, fsUnloading, fsFailed,
     fsDisposed);
 
-  { typed-payload listener (strongly-typed On<TPayload> bridge): the payload is
-    carried as TValue internally; the generic wrapper in Oasis.TypedEvents
-    converts to/from TPayload at the API boundary. }
+  /// <summary>Strongly-typed event bridge listener carrying the payload internally as TValue.</summary>
   TValueHandler = reference to procedure(const AValue: TValue);
-  { Delphi/Oasis truthiness (spec §20 #1): TValue.Empty, False, nil object, and
-    nil interface are falsy; 0 and '' are intentionally truthy under Delphi
-    semantics (unlike JS). }
+
+  /// <summary>Delphi/Oasis truthiness: TValue.Empty, False, nil object, and nil interface are falsy; 0 and '' are truthy.</summary>
 function OasisIsTruthy(const AValue: TValue): Boolean;
 implementation
 
