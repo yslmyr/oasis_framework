@@ -17,7 +17,15 @@
   registry hands out a bare IInterface): it passes the GUID through
   QueryInterface, which grants the caller that same single _AddRef. The two
   styles are deliberately different - never share a conversion helper
-  between them. }
+  between them.
+
+  Concurrency and host contract: mORMot2 TInterfaceResolver is not
+  reference-counted, and TServiceContainer / TInterfaceResolverInjected are
+  NOT thread-safe (unlike TInterfaceResolverList, which uses TRWLightLock).
+  Callers sharing those resolvers across threads must synchronize externally.
+  Invoking either bridge concurrently with host unload or bridge teardown
+  violates the host contract; callers must drain/stop consumers before
+  unloading or destroying the resolver. }
 
 interface
 
@@ -33,7 +41,19 @@ type
     shared, a transient class registration yields a fresh instance per
     resolve; a lazy-singleton memo would wrongly freeze that). Unmounting the
     bridge cascades to Oasis consumers. AInterfaces are TypeInfo(Ixxx)
-    values - compile-time checked. }
+    values - compile-time checked; Apply rejects nil, non-interface RTTI,
+    interfaces lacking ifHasGuid, and explicit all-zero GUIDs with
+    EOasisError (IInterface is allowed).
+
+    Lifetime / thread-safety boundary: mORMot2 sicShared reuses one instance
+    for all calls (the service implementation must be thread-safe), whereas
+    sicPerThread keeps one instance per calling thread. Because every mirrored
+    entry uses RegisterTransient, each Oasis resolve pierces through to
+    mORMot2 and preserves those semantics instead of freezing the first
+    result. TServiceContainer and TInterfaceResolverInjected are NOT
+    thread-safe; concurrent access requires external synchronization, and
+    concurrent bridge unload/destruction while factories are executing
+    violates the host contract. }
   TMormotServicesPlugin = class(TOasisPlugin)
   strict private
     FResolver: TInterfaceResolver;
@@ -57,7 +77,15 @@ type
     propagates EOasisServiceFactoryError for a nil-returning or raising
     factory. A registered-but-failing service can therefore answer
     Implements=True while TryResolve does not succeed - existence is not
-    resolvability, callers must not treat Implements as a resolve guarantee. }
+    resolvability, callers must not treat Implements as a resolve guarantee.
+
+    GUID and concurrency contract: Implements and TryResolve validate
+    aInterface (non-nil, rkInterface, ifHasGuid, non-nil and non-zero GUID;
+    IInterface is allowed) and return False on invalid type info or when the
+    registry returns nil. Calling this resolver concurrently with Oasis host
+    unload/teardown violates the host contract; when composed into mORMot2
+    TServiceContainer or TInterfaceResolverInjected (which are NOT
+    thread-safe), callers must serialize concurrent access externally. }
   TOasisResolver = class(TInterfaceResolver)
   strict private
     FRegistry: IServiceRegistry;
@@ -68,6 +96,24 @@ type
   end;
 
 implementation
+
+function TryGetValidInterfaceGuid(AInfo: PRttiInfo; out AGuid: TGUID): Boolean;
+var
+  LIntfType: PRttiInterfaceTypeData;
+  LGuid: PGuid;
+begin
+  AGuid := Default(TGUID);
+  if (AInfo = nil) or (AInfo^.Kind <> rkInterface) then
+    Exit(False);
+  LIntfType := AInfo^.InterfaceType;
+  if (LIntfType = nil) or not (ifHasGuid in LIntfType^.IntfFlags) then
+    Exit(False);
+  LGuid := AInfo^.InterfaceGuid;
+  if (LGuid = nil) or IsNullGuid(LGuid^) then
+    Exit(False);
+  AGuid := LGuid^;
+  Result := True;
+end;
 
 { TMormotServicesPlugin }
 
@@ -87,8 +133,9 @@ end;
 destructor TMormotServicesPlugin.Destroy;
 begin
   if FOwnsResolver then
-    FResolver.Free;
-  FResolver := nil;
+    FreeAndNil(FResolver)
+  else
+    FResolver := nil;
   inherited Destroy;
 end;
 
@@ -121,22 +168,20 @@ procedure TMormotServicesPlugin.Apply(const Ctx: IContext);
 
 var
   I: Integer;
-  LInfo: PRttiInfo;
+  LGuids: TArray<TGUID>;
 begin
   if FResolver = nil then
     raise EOasisError.Create('mORMot resolver cannot be nil');
+  SetLength(LGuids, Length(FInterfaces));
   for I := 0 to Length(FInterfaces) - 1 do
-  begin
-    LInfo := FInterfaces[I];
-    if (LInfo = nil) or (LInfo^.InterfaceGuid = nil) then
+    if not TryGetValidInterfaceGuid(FInterfaces[I], LGuids[I]) then
       raise EOasisError.Create('mORMot mirrored interface must have a valid GUID');
-  end;
   { nested RegisterOne: value parameters give each closure its own AGuid/AInfo
     (Delphi anonymous methods capture by reference - loop vars would be shared).
-    GUID via mormot's own TRttiInfo.InterfaceGuid (PRttiInfo lives in
-    mormot.core.rtti - Delphi uses are non-transitive). }
+    GUID validated via TryGetValidInterfaceGuid (Kind, ifHasGuid, non-nil,
+    not IsNullGuid; allows IInterface). }
   for I := 0 to Length(FInterfaces) - 1 do
-    RegisterOne(FInterfaces[I]^.InterfaceGuid^, FInterfaces[I]);
+    RegisterOne(LGuids[I], FInterfaces[I]);
 end;
 
 { TOasisResolver }
@@ -150,14 +195,14 @@ end;
 function TOasisResolver.TryResolve(aInterface: PRttiInfo; out Obj): Boolean;
 var
   LInst, LConv: IInterface;
-  LGuid: PGuid;
+  LGuid: TGUID;
 begin
   { Reverse of the forward closure above: pull ONE instance out of the Oasis
-    registry (GUID via mormot's TRttiInfo extension, like Apply) and CONVERT
-    it to the REQUESTED interface entry before handing it out. The registry
-    stores a bare IInterface, but mORMot callers index the returned pointer
-    with the target interface's vtable - a raw IInterface(Obj) := copy hands
-    them the wrong entry (AV on first method call). mORMot's own
+    registry (GUID validated via TryGetValidInterfaceGuid, like Apply) and
+    CONVERT it to the REQUESTED interface entry before handing it out. The
+    registry stores a bare IInterface, but mORMot callers index the returned
+    pointer with the target interface's vtable - a raw IInterface(Obj) := copy
+    hands them the wrong entry (AV on first method call). mORMot's own
     TInterfaceResolverList only copies raw because Add() pre-converts its
     instances via GetInterfaceFromEntry; its fDependencies path converts via
     GetInterface(guid, Obj) - QueryInterface passthrough is the IInterface-
@@ -167,28 +212,23 @@ begin
     Clear untyped out slot first: mORMot ResolveByPair/AutoResolve pass a raw
     pointer dereference, so the compiler does not emit _IntfClear on overwrite. }
   IInterface(Obj) := nil;
-  if (FRegistry = nil) or (aInterface = nil) then
+  if (FRegistry = nil) or not TryGetValidInterfaceGuid(aInterface, LGuid) then
     Exit(False);
-  LGuid := aInterface^.InterfaceGuid;
-  if LGuid = nil then
-    Exit(False);
-  Result := FRegistry.Resolve(LGuid^, LInst) and
-            (LInst.QueryInterface(LGuid^, LConv) = 0);
+  Result := FRegistry.Resolve(LGuid, LInst) and
+            (LInst <> nil) and
+            (LInst.QueryInterface(LGuid, LConv) = 0);
   if Result then
     IInterface(Obj) := LConv;
 end;
 
 function TOasisResolver.Implements(aInterface: PRttiInfo): Boolean;
 var
-  LGuid: PGuid;
+  LGuid: TGUID;
 begin
   { Has never triggers a factory build - cheap probe, mirrors registry semantics. }
-  if (FRegistry = nil) or (aInterface = nil) then
+  if (FRegistry = nil) or not TryGetValidInterfaceGuid(aInterface, LGuid) then
     Exit(False);
-  LGuid := aInterface^.InterfaceGuid;
-  if LGuid = nil then
-    Exit(False);
-  Result := FRegistry.Has(LGuid^);
+  Result := FRegistry.Has(LGuid);
 end;
 
 end.

@@ -72,6 +72,18 @@ type
     function IsClaimed: Boolean;
   end;
 
+  { Lightweight disposable slot holding FObj directly without allocating an
+    extra cleanup closure or returned disposer wrapper. }
+  TDisposableEntry = class(TInterfacedObject, TEffectScope.IEffectEntry)
+  strict private
+    FClaimed: Integer;
+    FObj: IInterface;
+  public
+    constructor Create(const AObj: IInterface);
+    function TryClaim(out ACleanup: TDisposer): Boolean;
+    function IsClaimed: Boolean;
+  end;
+
 function MakeEntryDisposer(const AEntry: TEffectScope.IEffectEntry): TDisposer;
 begin
   { Standalone factory so the closure captures ONLY AEntry (not TEffectScope). }
@@ -113,6 +125,35 @@ begin
 end;
 
 function TEffectEntry.IsClaimed: Boolean;
+begin
+  Result := TInterlocked.CompareExchange(FClaimed, 0, 0) = 2;
+end;
+
+{ TDisposableEntry }
+
+constructor TDisposableEntry.Create(const AObj: IInterface);
+begin
+  inherited Create;
+  FObj := AObj;
+  FClaimed := 0;
+end;
+
+function TDisposableEntry.TryClaim(out ACleanup: TDisposer): Boolean;
+var
+  LObj: IInterface;
+begin
+  ACleanup := nil;
+  Result := TInterlocked.CompareExchange(FClaimed, 1, 0) = 0;
+  if Result then
+  begin
+    LObj := FObj;
+    FObj := nil;
+    TInterlocked.Exchange(FClaimed, 2);
+    LObj := nil;
+  end;
+end;
+
+function TDisposableEntry.IsClaimed: Boolean;
 begin
   Result := TInterlocked.CompareExchange(FClaimed, 0, 0) = 2;
 end;
@@ -244,8 +285,13 @@ begin
 end;
 
 procedure TEffectScope.AddDisposable(AObj: IInterface);
+var
+  LEntry: IEffectEntry;
 begin
-  AddCleanup(procedure begin AObj := nil; end);
+  if AObj = nil then
+    Exit;
+  LEntry := TDisposableEntry.Create(AObj);
+  PushEntry(LEntry);
 end;
 
 procedure TEffectScope.Dispose;

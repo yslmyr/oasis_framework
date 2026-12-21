@@ -1,44 +1,51 @@
 ﻿unit Oasis.Spin;
 
 (* Oasis framework - lightweight spin locks for very short critical sections
-  (inspired by the pattern used in mORMot2's TLightLock/TRWLightLock, but
-  written from scratch for Oasis's MIT licensing).
+  (independent Oasis MIT implementation; NOT derived from third-party code).
 
-  - TOasisSpinLock: exclusive, NON-reentrant, one Integer of state.
-  - TOasisRWSpinLock: multiple concurrent readers / single writer,
-    NON-reentrant and non-upgradable. Bit 0 = write flag; upper bits = reader
-    count.
+  - TOasisSpinLock: exclusive, NON-reentrant, one Integer of state (4 bytes).
+  - TOasisRWSpinLock: writer-preferring, multiple concurrent readers / single
+    writer, NON-reentrant and non-upgradable, one Integer of state (4 bytes).
+    Bit 0 = writer gate (claimed by a waiting or active writer to block new
+    readers); bits 1.. = active reader count * 2.
 
-  Both spin on TInterlocked.CompareExchange and yield the core between
-  attempts (SwitchToThread on Windows, TThread.Yield elsewhere). They are meant for
-  critical sections lasting a few CPU cycles - exactly the profile of the
+  Fast paths are inline and use TInterlocked; contended slow paths are
+  non-inline TTAS loops with progressive backoff (SwitchToThread on Windows /
+  TThread.Yield elsewhere -> Sleep(0) -> Sleep(1)). They are meant for critical
+  sections lasting a few CPU cycles - exactly the profile of the
   event/service/effect hot paths. For long sections keep TCriticalSection.
-  WARNING: calling Enter twice on the same thread deadlocks (non-reentrant). *)
+
+  WARNING:
+  - Calling Enter or EnterWrite twice on the same thread deadlocks.
+  - NEVER call EnterRead twice (nested) on the same thread: a waiting writer
+    holding bit 0 blocks the second EnterRead and deadlocks against the outer
+    reader. *)
 
 interface
 
 uses
-  System.SysUtils;
+  System.SysUtils, System.SyncObjs;
 
 type
   TOasisSpinLock = record
   strict private
     FLocked: Integer;
-    class procedure YieldCore; static;
+    procedure EnterSpin;
   public
-    procedure Enter;
-    procedure Leave;
+    procedure Enter; inline;
+    procedure Leave; inline;
   end;
 
   TOasisRWSpinLock = record
   strict private
-    FState: Integer;   { bit 0 = writer; bits 1.. = reader count * 2 }
-    class procedure YieldCore; static;
+    FState: Integer;   { bit 0 = writer gate; bits 1.. = reader count * 2 }
+    procedure EnterReadSpin;
+    procedure EnterWriteSpin;
   public
-    procedure EnterRead;
-    procedure LeaveRead;
-    procedure EnterWrite;
-    procedure LeaveWrite;
+    procedure EnterRead; inline;
+    procedure LeaveRead; inline;
+    procedure EnterWrite; inline;
+    procedure LeaveWrite; inline;
   end;
 
 {$IFDEF MSWINDOWS}
@@ -52,84 +59,123 @@ function OasisCurrentThreadID: TThreadID;
 implementation
 
 uses
-  System.SyncObjs,
   {$IFDEF MSWINDOWS}
   Winapi.Windows;
   {$ELSE}
   System.Classes, Posix.Pthread;
   {$ENDIF}
 
+procedure SpinBackoff(var ASpins: Integer);
+begin
+  Inc(ASpins);
+  if ASpins <= 16 then
+  begin
+    {$IFDEF MSWINDOWS}
+    SwitchToThread;
+    {$ELSE}
+    TThread.Yield;
+    {$ENDIF}
+  end
+  else if ASpins <= 64 then
+    Sleep(0)
+  else
+    Sleep(1);
+end;
+
 { TOasisSpinLock }
 
-class procedure TOasisSpinLock.YieldCore;
+procedure TOasisSpinLock.EnterSpin;
+var
+  LSpins: Integer;
 begin
-  {$IFDEF MSWINDOWS}
-  SwitchToThread;
-  {$ELSE}
-  TThread.Yield;
-  {$ENDIF}
+  LSpins := 0;
+  repeat
+    if (FLocked = 0) and (TInterlocked.CompareExchange(FLocked, 1, 0) = 0) then
+      Exit;
+    SpinBackoff(LSpins);
+  until False;
 end;
 
 procedure TOasisSpinLock.Enter;
 begin
-  while TInterlocked.CompareExchange(FLocked, 1, 0) <> 0 do
-    YieldCore;
+  if AtomicCmpExchange(FLocked, 1, 0) <> 0 then
+    EnterSpin;
 end;
 
 procedure TOasisSpinLock.Leave;
 begin
-  TInterlocked.Exchange(FLocked, 0);
+  AtomicExchange(FLocked, 0);
 end;
 
 { TOasisRWSpinLock }
 
-class procedure TOasisRWSpinLock.YieldCore;
+procedure TOasisRWSpinLock.EnterReadSpin;
+var
+  LState: Integer;
+  LSpins: Integer;
 begin
-  {$IFDEF MSWINDOWS}
-  SwitchToThread;
-  {$ELSE}
-  TThread.Yield;
-  {$ENDIF}
+  LSpins := 0;
+  repeat
+    LState := FState;
+    if (LState and 1) = 0 then
+    begin
+      if TInterlocked.CompareExchange(FState, LState + 2, LState) = LState then
+        Exit;
+    end;
+    SpinBackoff(LSpins);
+  until False;
 end;
 
 procedure TOasisRWSpinLock.EnterRead;
-var
-  LOld: Integer;
-  LOk: Boolean;
 begin
-  repeat
-    LOld := FState;
-    LOk := (LOld and 1) = 0;
-    if LOk then
-      LOk := TInterlocked.CompareExchange(FState, LOld + 2, LOld) = LOld;
-    if not LOk then
-      YieldCore;
-  until LOk;
+  if AtomicCmpExchange(FState, 2, 0) <> 0 then
+    EnterReadSpin;
 end;
 
 procedure TOasisRWSpinLock.LeaveRead;
 begin
-  TInterlocked.Add(FState, -2);
+  AtomicIncrement(FState, -2);
+end;
+
+procedure TOasisRWSpinLock.EnterWriteSpin;
+var
+  LState: Integer;
+  LSpins: Integer;
+begin
+  LSpins := 0;
+  { Phase 1: acquire writer gate (bit 0) to block all new readers. }
+  repeat
+    LState := FState;
+    if (LState and 1) = 0 then
+    begin
+      if TInterlocked.CompareExchange(FState, LState or 1, LState) = LState then
+      begin
+        if LState = 0 then
+          Exit;
+        Break;
+      end;
+    end;
+    SpinBackoff(LSpins);
+  until False;
+
+  { Phase 2: hold writer gate until active readers drain (FState = 1). }
+  LSpins := 0;
+  repeat
+    if (FState = 1) and (TInterlocked.CompareExchange(FState, 1, 1) = 1) then
+      Exit;
+    SpinBackoff(LSpins);
+  until False;
 end;
 
 procedure TOasisRWSpinLock.EnterWrite;
-var
-  LOld: Integer;
-  LOk: Boolean;
 begin
-  repeat
-    LOld := FState;
-    LOk := LOld = 0;
-    if LOk then
-      LOk := TInterlocked.CompareExchange(FState, 1, 0) = 0;
-    if not LOk then
-      YieldCore;
-  until LOk;
+  if AtomicCmpExchange(FState, 1, 0) <> 0 then
+    EnterWriteSpin;
 end;
 
 procedure TOasisRWSpinLock.LeaveWrite;
 begin
-  TInterlocked.Exchange(FState, 0);
+  AtomicExchange(FState, 0);
 end;
 
 function OasisCurrentThreadID: TThreadID;

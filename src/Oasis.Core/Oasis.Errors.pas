@@ -71,7 +71,7 @@ begin
   finally
     LBuilder.Free;
   end;
-  FMessages := AMessages;
+  FMessages := Copy(AMessages);
 end;
 
 { EOasisDisposeError }

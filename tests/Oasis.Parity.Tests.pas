@@ -373,7 +373,8 @@ begin
     LParentScope.Dispose;
   end;
 
-  { (d) Custom stub IEventBus parent raising EOasisError propagates unmodified }
+  { (d) Custom stub IEventBus parent raising non-EOasisEventError is isolated
+    and aggregated into EOasisEventError (BC-5(3), aligned with Emit/EmitValue) }
   LPropagated := False;
   LChildScope := TEffectScope.Create;
   try
@@ -388,14 +389,17 @@ begin
       LChildBus.Bail('prop', []);
     except
       on E: EOasisEventError do
-        Assert.Fail('Non-EOasisEventError from parent must not be wrapped into EOasisEventError');
-      on E: EOasisError do
       begin
         LPropagated := True;
-        Assert.AreEqual('parent-direct-error', E.Message);
+        Assert.AreEqual<Integer>(2, Length(E.Messages));
+        Assert.IsTrue(E.Messages[0].Contains('child-before-parent'),
+          'expected child error message, got: ' + E.Messages[0]);
+        Assert.IsTrue(E.Messages[1].Contains('parent-direct-error'),
+          'expected parent error message, got: ' + E.Messages[1]);
       end;
     end;
-    Assert.IsTrue(LPropagated, 'expected parent EOasisError to propagate unmodified');
+    Assert.IsTrue(LPropagated,
+      'expected parent non-EOasisEventError to be aggregated into EOasisEventError');
   finally
     LChildScope.Dispose;
   end;

@@ -35,6 +35,11 @@ type
     procedure Bang;
   end;
 
+  IZeroGuidService = interface
+    ['{00000000-0000-0000-0000-000000000000}']
+    procedure Ping;
+  end;
+
   InjectAttributeConsumer = class(TObject)
   strict private
     [Inject] FGreet: IGreetService;
@@ -74,6 +79,11 @@ type
   BadNoGuidField = class(TObject)
   strict private
     [Inject] FGuidless: IGuidlessService;  { field type has no GUID directive }
+  end;
+
+  BadZeroGuidField = class(TObject)
+  strict private
+    [Inject] FZero: IZeroGuidService;
   end;
 
   MismatchConsumer = class(TObject)
@@ -194,6 +204,8 @@ type
     [Test] procedure Need_Missing_Raises_And_TryNeed_False;
     [Test] procedure Populate_PartialFailure_RollsBackEarlierFields;
     [Test] procedure TryNeed_InvalidArgs_Raises_And_Unregistered_ReturnsFalse;
+    [Test] procedure Populate_Guard_Checks_NilRegistry_NilClass_And_NilResolved;
+    [Test] procedure ZeroGuid_Interface_Rejected_By_TryNeed_Need_And_FieldGuids;
     [Test] procedure Shadow_InjectAttribute_Raises_CrossPackage_Diagnostic;
   end;
 
@@ -421,6 +433,121 @@ begin
     EOasisInjectError);
   Assert.WillRaise(
     procedure begin TOasisDI.TryNeed<IGuidlessService>(R, LGuidless); end,
+    EOasisInjectError);
+end;
+
+type
+  TNilResolveRegistry = class(TInterfacedObject, IServiceRegistry)
+  public
+    procedure Register(const AGUID: TGUID; AInstance: IInterface);
+    procedure RegisterFactory(const AGUID: TGUID; AFactory: TFunc<IInterface>);
+    procedure RegisterTransient(const AGUID: TGUID; AFactory: TFunc<IInterface>);
+    function Unregister(const AGUID: TGUID): Boolean;
+    function Get(const AGUID: TGUID): IInterface;
+    function Resolve(const AGUID: TGUID; out AInstance: IInterface): Boolean;
+    function Has(const AGUID: TGUID): Boolean;
+    procedure SetOnServiceAdded(AHandler: TServiceAddedEvent);
+    procedure SetOnServiceRemoved(AHandler: TServiceRemovedEvent);
+    procedure SetOwnerScope(AScope: IEffectScope);
+  end;
+
+procedure TNilResolveRegistry.Register(const AGUID: TGUID;
+  AInstance: IInterface);
+begin
+end;
+
+procedure TNilResolveRegistry.RegisterFactory(const AGUID: TGUID;
+  AFactory: TFunc<IInterface>);
+begin
+end;
+
+procedure TNilResolveRegistry.RegisterTransient(const AGUID: TGUID;
+  AFactory: TFunc<IInterface>);
+begin
+end;
+
+function TNilResolveRegistry.Unregister(const AGUID: TGUID): Boolean;
+begin
+  Result := False;
+end;
+
+function TNilResolveRegistry.Get(const AGUID: TGUID): IInterface;
+begin
+  Result := nil;
+end;
+
+function TNilResolveRegistry.Resolve(const AGUID: TGUID;
+  out AInstance: IInterface): Boolean;
+begin
+  AInstance := nil;
+  Result := True;
+end;
+
+function TNilResolveRegistry.Has(const AGUID: TGUID): Boolean;
+begin
+  Result := True;
+end;
+
+procedure TNilResolveRegistry.SetOnServiceAdded(AHandler: TServiceAddedEvent);
+begin
+end;
+
+procedure TNilResolveRegistry.SetOnServiceRemoved(
+  AHandler: TServiceRemovedEvent);
+begin
+end;
+
+procedure TNilResolveRegistry.SetOwnerScope(AScope: IEffectScope);
+begin
+end;
+
+procedure TInjectorTests.Populate_Guard_Checks_NilRegistry_NilClass_And_NilResolved;
+var
+  LObj: InjectAttributeConsumer;
+  LPlain: TObject;
+  R: IServiceRegistry;
+  LGuids: TArray<TGUID>;
+begin
+  LObj := InjectAttributeConsumer.Create;
+  LPlain := TObject.Create;
+  try
+    Assert.WillRaise(
+      procedure begin TOasisInjector.Populate(LObj, nil); end,
+      EOasisInjectError);
+    Assert.WillRaise(
+      procedure begin TOasisInjector.Populate(LPlain, nil); end,
+      EOasisInjectError);
+
+    R := TServiceRegistry.Create(nil);
+    TOasisInjector.Populate(nil, R);
+
+    LGuids := TOasisInjector.FieldGuids(nil);
+    Assert.AreEqual<Integer>(0, Length(LGuids));
+
+    R := TNilResolveRegistry.Create;
+    Assert.WillRaise(
+      procedure begin TOasisInjector.Populate(LObj, R); end,
+      EOasisInjectError);
+  finally
+    LPlain.Free;
+    LObj.Free;
+  end;
+end;
+
+procedure TInjectorTests.ZeroGuid_Interface_Rejected_By_TryNeed_Need_And_FieldGuids;
+var
+  R: IServiceRegistry;
+  LZero: IZeroGuidService;
+begin
+  R := TServiceRegistry.Create(nil);
+  Assert.WillRaise(
+    procedure begin TOasisDI.TryNeed<IZeroGuidService>(R, LZero); end,
+    EOasisInjectError);
+  Assert.WillRaise(
+    procedure var X: IZeroGuidService; begin X := TOasisDI.Need<IZeroGuidService>(R); end,
+    EOasisInjectError);
+  Assert.WillRaise(
+    procedure begin TOasisInjector.FieldGuids(BadZeroGuidField); end,
     EOasisInjectError);
 end;
 

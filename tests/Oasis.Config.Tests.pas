@@ -51,6 +51,15 @@ type
 
     [Test]
     procedure Custom_Plugin_Name_And_Default_Name_Compatibility;
+
+    [Test]
+    procedure Utf8_Bom_And_NoBom_Json_Both_Parse;
+
+    [Test]
+    procedure NonObject_Plugin_Section_Raises_EOasisConfigError;
+
+    [Test]
+    procedure Config_Keys_Are_Case_Insensitive_And_Override;
   end;
 
 implementation
@@ -457,6 +466,136 @@ begin
       Assert.AreEqual(fsDisposed, Ctx.PluginState('json-config'));
       LCfg := Ctx.Services.Get(IOasisConfig) as IOasisConfig;
       Assert.AreEqual('v', LCfg.Value('app', 'k', ''));
+    finally
+      Ctx.Dispose;
+    end;
+  finally
+    if TFile.Exists(LPath) then
+      TFile.Delete(LPath);
+  end;
+end;
+
+procedure TConfigTests.Utf8_Bom_And_NoBom_Json_Both_Parse;
+var
+  LPath: string;
+  LBom, LPayload, LWithBom: TBytes;
+  Ctx: IContext;
+  LCfg: IOasisConfig;
+begin
+  LPath := TPath.Combine(TPath.GetTempPath, 'oasis_cfg_utf8_bom.json');
+  LPayload := TEncoding.UTF8.GetBytes('{"plugins":{"app":{"config":{"msg":"' +
+    #$4F60#$597D + '"}}}}');
+  LBom := TEncoding.UTF8.GetPreamble;
+  SetLength(LWithBom, Length(LBom) + Length(LPayload));
+  if Length(LBom) > 0 then
+    Move(LBom[0], LWithBom[0], Length(LBom));
+  if Length(LPayload) > 0 then
+    Move(LPayload[0], LWithBom[Length(LBom)], Length(LPayload));
+  try
+    { UTF-8 with BOM }
+    TFile.WriteAllBytes(LPath, LWithBom);
+    Ctx := TContext.Create('bom');
+    try
+      Ctx.Plugin(TJsonConfigPlugin.Create(LPath));
+      LCfg := Ctx.Services.Get(IOasisConfig) as IOasisConfig;
+      Assert.AreEqual(string(#$4F60#$597D), LCfg.Value('app', 'msg', ''));
+    finally
+      Ctx.Dispose;
+    end;
+
+    { UTF-8 without BOM }
+    TFile.WriteAllBytes(LPath, LPayload);
+    Ctx := TContext.Create('nobom');
+    try
+      Ctx.Plugin(TJsonConfigPlugin.Create(LPath));
+      LCfg := Ctx.Services.Get(IOasisConfig) as IOasisConfig;
+      Assert.AreEqual(string(#$4F60#$597D), LCfg.Value('app', 'msg', ''));
+    finally
+      Ctx.Dispose;
+    end;
+  finally
+    if TFile.Exists(LPath) then
+      TFile.Delete(LPath);
+  end;
+end;
+
+procedure TConfigTests.NonObject_Plugin_Section_Raises_EOasisConfigError;
+var
+  LPath: string;
+  Ctx: IContext;
+  LPlugin: IPlugin;
+  LRaised: Boolean;
+  Host: THost;
+begin
+  LPath := TPath.Combine(TPath.GetTempPath, 'oasis_cfg_nonobj_plugin.json');
+  TFile.WriteAllText(LPath, '{"plugins":{"bad":123}}');
+  try
+    LRaised := False;
+    Ctx := TContext.Create('root');
+    try
+      LPlugin := TJsonConfigPlugin.Create(LPath);
+      try
+        LPlugin.Apply(Ctx);
+      except
+        on E: EOasisConfigError do
+          LRaised := True;
+      end;
+      Assert.IsTrue(LRaised, 'Non-object plugin section must raise EOasisConfigError');
+    finally
+      LPlugin := nil;
+      Ctx.Dispose;
+    end;
+
+    Host := THost.Create;
+    try
+      Host.Mount(TJsonConfigPlugin.Create(LPath));
+      Assert.AreEqual(fsFailed, Host.PluginState('json-config'));
+      Assert.AreEqual<Integer>(1, Integer(Length(Host.FailedPlugins)));
+      Assert.IsFalse(Host.Root.Services.Has(IOasisConfig));
+    finally
+      Host.Free;
+    end;
+  finally
+    if TFile.Exists(LPath) then
+      TFile.Delete(LPath);
+  end;
+end;
+
+procedure TConfigTests.Config_Keys_Are_Case_Insensitive_And_Override;
+var
+  LPath: string;
+  Ctx: IContext;
+  LCfg: IOasisConfig;
+begin
+  LPath := TPath.Combine(TPath.GetTempPath, 'oasis_cfg_key_case.json');
+  try
+    { Single layer: "Port" overrides "port" }
+    TFile.WriteAllText(LPath,
+      '{"plugins":{"srv":{"config":{"port":"8080","Port":"9090"}}}}');
+    Ctx := TContext.Create('single');
+    try
+      Ctx.Plugin(TJsonConfigPlugin.Create(LPath));
+      LCfg := Ctx.Services.Get(IOasisConfig) as IOasisConfig;
+      Assert.AreEqual('9090', LCfg.Value('srv', 'port', ''));
+      Assert.AreEqual('9090', LCfg.Value('srv', 'Port', ''));
+      Assert.AreEqual('9090', LCfg.Value('srv', 'PORT', ''));
+      Assert.IsTrue(LCfg.HasValue('srv', 'PoRt'));
+    finally
+      Ctx.Dispose;
+    end;
+
+    { Env layer: "Port" overrides base "port" }
+    TFile.WriteAllText(LPath,
+      '{"plugins":{"srv":{"config":{"port":"8080"}}},' +
+      '"env":{"prod":{"plugins":{"srv":{"config":{"Port":"9090"}}}}}}');
+    Ctx := TContext.Create('env');
+    try
+      Ctx.Plugin(TJsonConfigPlugin.Create(LPath, 'prod'));
+      LCfg := Ctx.Services.Get(IOasisConfig) as IOasisConfig;
+      Assert.AreEqual('9090', LCfg.Value('srv', 'port', ''));
+      Assert.AreEqual('9090', LCfg.Value('srv', 'Port', ''));
+      Assert.AreEqual('9090', LCfg.Value('srv', 'PORT', ''));
+      Assert.IsTrue(LCfg.HasValue('srv', 'PoRt'));
     finally
       Ctx.Dispose;
     end;

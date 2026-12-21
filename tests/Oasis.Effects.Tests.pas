@@ -31,6 +31,12 @@ type
 
     [Test]
     procedure Long_Lived_Scope_Compacts_Claimed_Entries_Bounded;
+
+    [Test]
+    procedure AddDisposable_Releases_On_Dispose_And_After_Dispose;
+
+    [Test]
+    procedure AggregateError_Messages_Copies_Input_Array;
   end;
 
 implementation
@@ -258,6 +264,93 @@ begin
     LOrder.Free;
   end;
 end;
+
+type
+  TTrackedDisposable = class(TInterfacedObject)
+  strict private
+    FOnDestroy: TProc;
+  public
+    constructor Create(AOnDestroy: TProc);
+    destructor Destroy; override;
+  end;
+
+constructor TTrackedDisposable.Create(AOnDestroy: TProc);
+begin
+  inherited Create;
+  FOnDestroy := AOnDestroy;
+end;
+
+destructor TTrackedDisposable.Destroy;
+begin
+  if Assigned(FOnDestroy) then
+    FOnDestroy();
+  inherited Destroy;
+end;
+
+function MakeTrackedDisposable(ACount: PInteger; AScope: IEffectScope): IInterface;
+begin
+  Result := TTrackedDisposable.Create(
+    procedure
+    begin
+      Inc(ACount^);
+      if AScope <> nil then
+        AScope.IsActive;
+    end);
+end;
+
+procedure TEffectsTests.AddDisposable_Releases_On_Dispose_And_After_Dispose;
+var
+  LScope: IEffectScope;
+  LObj: IInterface;
+  LReleased: Integer;
+begin
+  LReleased := 0;
+  LScope := TEffectScope.Create;
+  LScope.AddDisposable(nil);
+
+  LObj := MakeTrackedDisposable(@LReleased, LScope);
+  LScope.AddDisposable(LObj);
+  LObj := nil;
+  Assert.AreEqual<Integer>(0, LReleased, 'active scope must retain disposable');
+
+  LScope.Dispose;
+  Assert.AreEqual<Integer>(1, LReleased, 'Dispose must release disposable once');
+  LScope.Dispose;
+  Assert.AreEqual<Integer>(1, LReleased);
+
+  LObj := MakeTrackedDisposable(@LReleased, LScope);
+  LScope.AddDisposable(LObj);
+  LObj := nil;
+  Assert.AreEqual<Integer>(2, LReleased,
+    'AddDisposable on disposed scope must release immediately outside lock');
+end;
+
+procedure TEffectsTests.AggregateError_Messages_Copies_Input_Array;
+var
+  LSrc: TArray<string>;
+  LDisposeErr: EOasisDisposeError;
+  LEventErr: EOasisEventError;
+begin
+  SetLength(LSrc, 2);
+  LSrc[0] := 'first';
+  LSrc[1] := 'second';
+  LDisposeErr := EOasisDisposeError.Create(LSrc);
+  LEventErr := EOasisEventError.Create(LSrc);
+  try
+    LSrc[0] := 'mutated';
+    LSrc[1] := 'changed';
+    Assert.AreEqual<Integer>(2, Length(LDisposeErr.Messages));
+    Assert.AreEqual('first', LDisposeErr.Messages[0]);
+    Assert.AreEqual('second', LDisposeErr.Messages[1]);
+    Assert.AreEqual<Integer>(2, Length(LEventErr.Messages));
+    Assert.AreEqual('first', LEventErr.Messages[0]);
+    Assert.AreEqual('second', LEventErr.Messages[1]);
+  finally
+    LDisposeErr.Free;
+    LEventErr.Free;
+  end;
+end;
+
 initialization
   TDUnitX.RegisterTestFixture(TEffectsTests);
 

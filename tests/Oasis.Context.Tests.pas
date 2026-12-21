@@ -84,6 +84,9 @@ type
 
     [Test]
     procedure EventBusFactory_Getter_Returns_Current_Factory;
+
+    [Test]
+    procedure Reload_Disposed_During_Teardown_Or_Remount_Exits_Cleanly;
   end;
 
 implementation
@@ -956,6 +959,71 @@ begin
   end;
   LGot := TContext.EventBusFactory();
   Assert.AreEqual(Assigned(LPrev), Assigned(LGot));
+end;
+
+procedure TContextTests.Reload_Disposed_During_Teardown_Or_Remount_Exits_Cleanly;
+var
+  Ctx: IContext;
+  LBeforeScope: IEffectScope;
+  LApplyCount, LACount, LBCount: Integer;
+begin
+  { Subcase A: Dispose triggered from plugin cleanup (Reload step 1) }
+  LApplyCount := 0;
+  Ctx := TContext.Create('reload-dispose-step1');
+  LBeforeScope := Ctx.Effects;
+  Ctx.Plugin('a',
+    procedure(C: IContext)
+    begin
+      Inc(LApplyCount);
+      C.Effects.AddCleanup(procedure begin C.Dispose; end);
+    end);
+  Ctx.Reload;
+  Assert.IsFalse(Ctx.IsActive, 'context must stay disposed after step-1 Dispose');
+  Assert.AreEqual<Integer>(1, LApplyCount, 'plugin must not remount after step-1 Dispose');
+  Assert.IsTrue(LBeforeScope = Ctx.Effects, 'step-3 must not replace disposed FContextEffects');
+  Assert.IsFalse(Ctx.Effects.IsActive, 'context scope must remain inactive');
+  LBeforeScope := nil;
+  Ctx := nil;
+
+  { Subcase B: Dispose triggered from context-level cleanup (Reload step 2) }
+  LApplyCount := 0;
+  Ctx := TContext.Create('reload-dispose-step2');
+  LBeforeScope := Ctx.Effects;
+  Ctx.Plugin('a',
+    procedure(C: IContext)
+    begin
+      Inc(LApplyCount);
+    end);
+  Ctx.Effects.AddCleanup(procedure begin Ctx.Dispose; end);
+  Ctx.Reload;
+  Assert.IsFalse(Ctx.IsActive, 'context must stay disposed after step-2 Dispose');
+  Assert.AreEqual<Integer>(1, LApplyCount, 'plugin must not remount after step-2 Dispose');
+  Assert.IsTrue(LBeforeScope = Ctx.Effects, 'step-3 must not replace disposed FContextEffects');
+  Assert.IsFalse(Ctx.Effects.IsActive, 'context scope must remain inactive');
+  LBeforeScope := nil;
+  Ctx := nil;
+
+  { Subcase C: Dispose triggered from first plugin Apply during step-4 loop }
+  LACount := 0;
+  LBCount := 0;
+  Ctx := TContext.Create('reload-dispose-step4');
+  Ctx.Plugin('a',
+    procedure(C: IContext)
+    begin
+      Inc(LACount);
+      if LACount = 2 then
+        C.Dispose;
+    end);
+  Ctx.Plugin('b',
+    procedure(C: IContext)
+    begin
+      Inc(LBCount);
+    end);
+  Ctx.Reload;
+  Assert.IsFalse(Ctx.IsActive, 'context must stay disposed after step-4 Dispose');
+  Assert.AreEqual<Integer>(2, LACount, 'first plugin ran on reload before disposing context');
+  Assert.AreEqual<Integer>(1, LBCount, 'second plugin must not mount after step-4 Dispose');
+  Ctx := nil;
 end;
 
 initialization

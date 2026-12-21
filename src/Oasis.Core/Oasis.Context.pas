@@ -166,6 +166,7 @@ uses
   System.Math;
 
 var
+  GGlobalHooksLock: TOasisSpinLock;
   GEventBusFactory: TEventBusFactory;
   GPluginActivator: IPluginActivator;
 
@@ -209,7 +210,12 @@ var
   LFactory: TEventBusFactory;
 begin
   LParentBus := AParent;
-  LFactory := GEventBusFactory;
+  GGlobalHooksLock.Enter;
+  try
+    LFactory := GEventBusFactory;
+  finally
+    GGlobalHooksLock.Leave;
+  end;
   if Assigned(LFactory) then
     Result := LFactory(FContextEffects, LParentBus)
   else
@@ -218,22 +224,50 @@ end;
 
 class function TContext.EventBusFactory: TEventBusFactory;
 begin
-  Result := GEventBusFactory;
+  GGlobalHooksLock.Enter;
+  try
+    Result := GEventBusFactory;
+  finally
+    GGlobalHooksLock.Leave;
+  end;
 end;
 
 class procedure TContext.SetEventBusFactory(AFactory: TEventBusFactory);
+var
+  LOld: TEventBusFactory;
 begin
-  GEventBusFactory := AFactory;
+  GGlobalHooksLock.Enter;
+  try
+    LOld := GEventBusFactory;
+    GEventBusFactory := AFactory;
+  finally
+    GGlobalHooksLock.Leave;
+  end;
+  LOld := nil;
 end;
 
 class function TContext.PluginActivator: IPluginActivator;
 begin
-  Result := GPluginActivator;
+  GGlobalHooksLock.Enter;
+  try
+    Result := GPluginActivator;
+  finally
+    GGlobalHooksLock.Leave;
+  end;
 end;
 
 class procedure TContext.SetPluginActivator(const AActivator: IPluginActivator);
+var
+  LOld: IPluginActivator;
 begin
-  GPluginActivator := AActivator;
+  GGlobalHooksLock.Enter;
+  try
+    LOld := GPluginActivator;
+    GPluginActivator := AActivator;
+  finally
+    GGlobalHooksLock.Leave;
+  end;
+  LOld := nil;
 end;
 
 procedure TContext.SetOnPluginFailed(AHandler: TPluginFailedEvent);
@@ -274,9 +308,12 @@ begin
 end;
 
 function TContext.Effects: IEffectScope;
+var
+  LActive: IEffectScope;
 begin
-  if (FActiveFiber <> nil) and (OasisCurrentThreadID = FOwnerThreadID) then
-    Result := FActiveFiber
+  LActive := FActiveFiber;
+  if (LActive <> nil) and (OasisCurrentThreadID = FOwnerThreadID) then
+    Result := LActive
   else
     Result := FContextEffects;
 end;
@@ -305,6 +342,7 @@ var
   LDisp: TDisposer;
   LEntry: TPluginEntry;
   LIdx: Integer;
+  LEventsObj, LServicesObj: TObject;
 begin
   CheckOwnerThread;
   if FDisposed then
@@ -325,12 +363,14 @@ begin
   FActiveFiber := LFiber;
   { While Apply runs on the owning thread, scope service/event registrations
     for this thread to the plugin fiber (leaving background threads unaffected). }
-  if (FEvents as TObject) is TEventBus then
-    TEventBus(FEvents as TObject).SetThreadOwnerScope(LFiber)
+  LEventsObj := FEvents as TObject;
+  if LEventsObj is TEventBus then
+    TEventBus(LEventsObj).SetThreadOwnerScope(LFiber)
   else
     FEvents.SetOwnerScope(LFiber);
-  if (FServices as TObject) is TServiceRegistry then
-    TServiceRegistry(FServices as TObject).SetThreadOwnerScope(LFiber)
+  LServicesObj := FServices as TObject;
+  if LServicesObj is TServiceRegistry then
+    TServiceRegistry(LServicesObj).SetThreadOwnerScope(LFiber)
   else
     FServices.SetOwnerScope(LFiber);
   try
@@ -373,12 +413,14 @@ begin
     end;
   finally
     FActiveFiber := LPrev;
-    if (FServices as TObject) is TServiceRegistry then
-      TServiceRegistry(FServices as TObject).SetThreadOwnerScope(LPrev)
+    LServicesObj := FServices as TObject;
+    if LServicesObj is TServiceRegistry then
+      TServiceRegistry(LServicesObj).SetThreadOwnerScope(LPrev)
     else
       FServices.SetOwnerScope(Effects); // ditto for service registrations
-    if (FEvents as TObject) is TEventBus then
-      TEventBus(FEvents as TObject).SetThreadOwnerScope(LPrev)
+    LEventsObj := FEvents as TObject;
+    if LEventsObj is TEventBus then
+      TEventBus(LEventsObj).SetThreadOwnerScope(LPrev)
     else
       FEvents.SetOwnerScope(Effects);  // back to the enclosing active scope
   end;
@@ -407,7 +449,7 @@ begin
         capture the plugin object via Self. Registered first so it is released
         last (after the plugin's own cleanups run). }
       C.Effects.AddDisposable(LPlugin);
-      LActivator := GPluginActivator;
+      LActivator := PluginActivator;
       if LActivator <> nil then
         LActivator.Activate(LObj, C);
       LPlugin.Apply(C);
@@ -467,6 +509,7 @@ var
   I: Integer;
   LErrors: TOasisErrorBag;
   LMsgs: TArray<string>;
+  LChildObj, LParentObj: TObject;
   LParentCtx: TContext;
 begin
   if FDisposed then
@@ -477,30 +520,43 @@ begin
   FOnPluginFailed := nil;
   LErrors := Default(TOasisErrorBag);
 
-  for I := FChildren.Count - 1 downto 0 do
-  try
-    if (not ACheckThread) and ((FChildren[I] as TObject) is TContext) then
-      TContext(FChildren[I] as TObject).DisposeUnchecked
-    else
-      FChildren[I].Dispose;
-  except
-    on E: Exception do
-      LErrors.Add(E);
-  end;
-  FChildren.Clear;
-  for I := FPlugins.Count - 1 downto 0 do
+  if FChildren <> nil then
   begin
-    FPlugins.List[I].State := fsUnloading;
-    if FPlugins[I].Fiber <> nil then
-      try
-        FPlugins[I].Fiber.Dispose;
-      except
-        on E: Exception do
-          LErrors.Add(E);
-      end;
+    for I := FChildren.Count - 1 downto 0 do
+    try
+      if not ACheckThread then
+      begin
+        LChildObj := FChildren[I] as TObject;
+        if LChildObj is TContext then
+          TContext(LChildObj).DisposeUnchecked
+        else
+          FChildren[I].Dispose;
+      end
+      else
+        FChildren[I].Dispose;
+    except
+      on E: Exception do
+        LErrors.Add(E);
+    end;
+    FChildren.Clear;
   end;
-  FPlugins.Clear;
+  if FPlugins <> nil then
+  begin
+    for I := FPlugins.Count - 1 downto 0 do
+    begin
+      FPlugins.List[I].State := fsUnloading;
+      if FPlugins[I].Fiber <> nil then
+        try
+          FPlugins[I].Fiber.Dispose;
+        except
+          on E: Exception do
+            LErrors.Add(E);
+        end;
+    end;
+    FPlugins.Clear;
+  end;
 
+  if FContextEffects <> nil then
   try
     FContextEffects.Dispose;
   except
@@ -518,11 +574,15 @@ begin
   { FIX-10: only explicit Dispose (ACheckThread=True, never DisposeUnchecked/Destroy
     at RefCount=0) when parent is a same-thread TContext. Placed BEFORE raise so
     throwing cleanups still detach, and as the LAST statement touching Self. }
-  if ACheckThread and (FParent <> nil) and ((FParent as TObject) is TContext) then
+  if ACheckThread and (FParent <> nil) then
   begin
-    LParentCtx := TContext(FParent as TObject);
-    if LParentCtx.FOwnerThreadID = OasisCurrentThreadID then
-      LParentCtx.DetachChild(Self);
+    LParentObj := FParent as TObject;
+    if LParentObj is TContext then
+    begin
+      LParentCtx := TContext(LParentObj);
+      if LParentCtx.FOwnerThreadID = OasisCurrentThreadID then
+        LParentCtx.DetachChild(Self);
+    end;
   end;
   if Length(LMsgs) > 0 then
     raise EOasisDisposeError.Create(LMsgs);
@@ -594,12 +654,16 @@ begin
     end;
     { 3. fresh context scope; rewire BOTH services and bus so new context-level
       registrations attach here }
+    if FDisposed then
+      Exit;
     FContextEffects := TEffectScope.Create;
     FServices.SetOwnerScope(FContextEffects);
     FEvents.SetOwnerScope(FContextEffects);
     { 4. re-run every plugin's Apply (re-registers effects/listeners/services) }
     for I := 0 to LSnap.Count - 1 do
     begin
+      if FDisposed then
+        Exit;
       LEntry := LSnap[I];
       MountUnderFreshFiber(LEntry.Name, LEntry.Apply, LEntry.Returned);
     end;
@@ -721,7 +785,7 @@ end;
 initialization
 
 finalization
-  GEventBusFactory := nil;
-  GPluginActivator := nil;
+  TContext.SetEventBusFactory(nil);
+  TContext.SetPluginActivator(nil);
 
 end.

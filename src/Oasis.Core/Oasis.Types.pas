@@ -52,17 +52,26 @@ type
 function OasisIsTruthy(const AValue: TValue): Boolean;
 implementation
 
+uses
+  System.TypInfo;
+
 function OasisIsTruthy(const AValue: TValue): Boolean;
 begin
-  if AValue.IsEmpty then
-    Exit(False);
-  if AValue.IsType<Boolean> then
-    Exit(AValue.AsBoolean);
-  if AValue.IsObject then
-    Exit(AValue.AsObject <> nil);
-  if AValue.IsType<IInterface> then
-    Exit(AValue.AsType<IInterface> <> nil);
-  Result := True;
+  case AValue.Kind of
+    tkUnknown:
+      Result := False;
+    tkEnumeration:
+      if AValue.TypeInfo = System.TypeInfo(Boolean) then
+        Result := AValue.AsBoolean
+      else
+        Result := True;
+    tkClass:
+      Result := AValue.AsObject <> nil;
+    tkInterface:
+      Result := AValue.AsInterface <> nil;
+  else
+    Result := True;
+  end;
 end;
 
 end.

@@ -53,8 +53,8 @@ end;
 
 function TOasisPlugin.Inject: TArray<TGUID>;
 var
-  I, J: Integer;
-  LFields: TArray<TGUID>;
+  I, J, LCount: Integer;
+  LFields, LMerged: TArray<TGUID>;
   LDup: Boolean;
 begin
   if not FInjectComputed then
@@ -64,22 +64,30 @@ begin
       plugin at every service registration (spec 3.3/N3), so zero-dependency
       plugins must not re-enter this branch either. }
     LFields := TOasisInjector.FieldGuids(ClassType);
-    FInjectMerged := Copy(FInject, 0, Length(FInject));
+    SetLength(LMerged, Length(FInject) + Length(LFields));
+    LCount := 0;
+    for I := 0 to High(FInject) do
+    begin
+      LMerged[LCount] := FInject[I];
+      Inc(LCount);
+    end;
     for I := 0 to High(LFields) do
     begin
       LDup := False;
-      for J := 0 to High(FInjectMerged) do
-        if IsEqualGUID(FInjectMerged[J], LFields[I]) then
+      for J := 0 to LCount - 1 do
+        if IsEqualGUID(LMerged[J], LFields[I]) then
         begin
           LDup := True;
           Break;
         end;
       if not LDup then
       begin
-        SetLength(FInjectMerged, Length(FInjectMerged) + 1);
-        FInjectMerged[High(FInjectMerged)] := LFields[I];
+        LMerged[LCount] := LFields[I];
+        Inc(LCount);
       end;
     end;
+    SetLength(LMerged, LCount);
+    FInjectMerged := LMerged;
     FInjectComputed := True;
   end;
   Result := FInjectMerged;

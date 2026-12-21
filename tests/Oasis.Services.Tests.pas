@@ -64,9 +64,18 @@ type
 
     [Test]
     procedure External_Scope_Outliving_Registry_Dispose_Is_Safe;
+
+    [Test]
+    procedure Register_Nil_Instance_Raises_EOasisError;
+
+    [Test]
+    procedure RWSpinLock_FourReaders_Writer_Not_Starved;
   end;
 
 implementation
+
+uses
+  System.Diagnostics, Oasis.Spin;
 
 { TCounter }
 
@@ -701,6 +710,209 @@ begin
   Assert.IsTrue(LRemoved, 'cleanup must still remove service while registry is alive');
   Assert.IsFalse(LAliveReg.Has(ICounter));
   LAliveReg := nil;
+end;
+
+procedure TServicesTests.Register_Nil_Instance_Raises_EOasisError;
+var
+  R: IServiceRegistry;
+begin
+  R := TServiceRegistry.Create(nil);
+  Assert.WillRaise(
+    procedure begin R.Register(ICounter, nil); end,
+    EOasisError);
+  Assert.IsFalse(R.Has(ICounter));
+end;
+
+type
+  TRWStarvationState = class
+  public
+    Lock: TOasisRWSpinLock;
+    Stop: Integer;
+    ReadersStarted: Integer;
+    ReaderActive: Integer;
+    WriterEntered: Integer;
+    WriterExclusiveViolation: Integer;
+    ReadersReady: TEvent;
+    WriterDone: TEvent;
+    ReaderDone: array[0..3] of TEvent;
+    ReaderErr: array[0..3] of string;
+    WriterErr: string;
+    constructor Create;
+    destructor Destroy; override;
+  end;
+
+constructor TRWStarvationState.Create;
+var
+  I: Integer;
+begin
+  inherited Create;
+  ReadersReady := TEvent.Create(nil, True, False, '');
+  WriterDone := TEvent.Create(nil, True, False, '');
+  for I := 0 to High(ReaderDone) do
+    ReaderDone[I] := TEvent.Create(nil, True, False, '');
+end;
+
+destructor TRWStarvationState.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to High(ReaderDone) do
+    ReaderDone[I].Free;
+  WriterDone.Free;
+  ReadersReady.Free;
+  inherited Destroy;
+end;
+
+function RemainingMs(const AWatch: TStopwatch; ABudgetMs: Int64): Cardinal;
+var
+  LRem: Int64;
+begin
+  LRem := ABudgetMs - AWatch.ElapsedMilliseconds;
+  if LRem <= 0 then
+    Result := 0
+  else
+    Result := Cardinal(LRem);
+end;
+
+function SpawnRWReader(AState: TRWStarvationState; AIdx: Integer): TThread;
+begin
+  Result := TThread.CreateAnonymousThread(
+    procedure
+    var
+      LJ: Integer;
+      LDummy: Integer;
+    begin
+      try
+        try
+          if TInterlocked.Increment(AState.ReadersStarted) = 4 then
+            AState.ReadersReady.SetEvent;
+          LDummy := 0;
+          while TInterlocked.CompareExchange(AState.Stop, 0, 0) = 0 do
+          begin
+            AState.Lock.EnterRead;
+            try
+              TInterlocked.Increment(AState.ReaderActive);
+              try
+                for LJ := 1 to 64 do
+                  Inc(LDummy, LJ);
+              finally
+                TInterlocked.Decrement(AState.ReaderActive);
+              end;
+            finally
+              AState.Lock.LeaveRead;
+            end;
+          end;
+          if LDummy = -1 then
+            raise Exception.Create('unreachable');
+        except
+          on E: Exception do
+            AState.ReaderErr[AIdx] := E.ClassName + ': ' + E.Message;
+        end;
+      finally
+        AState.ReaderDone[AIdx].SetEvent;
+      end;
+    end);
+  Result.FreeOnTerminate := False;
+end;
+
+function SpawnRWWriter(AState: TRWStarvationState; const AWatch: TStopwatch;
+  AIterations: Integer): TThread;
+begin
+  Result := TThread.CreateAnonymousThread(
+    procedure
+    var
+      LI: Integer;
+    begin
+      try
+        try
+          if AState.ReadersReady.WaitFor(RemainingMs(AWatch, 5000)) <> wrSignaled then
+            raise Exception.Create('readers did not start within 5000ms');
+          for LI := 1 to AIterations do
+          begin
+            AState.Lock.EnterWrite;
+            try
+              if TInterlocked.CompareExchange(AState.ReaderActive, 0, 0) <> 0 then
+                TInterlocked.Increment(AState.WriterExclusiveViolation);
+              TInterlocked.Increment(AState.WriterEntered);
+              TThread.Yield;
+              if TInterlocked.CompareExchange(AState.ReaderActive, 0, 0) <> 0 then
+                TInterlocked.Increment(AState.WriterExclusiveViolation);
+            finally
+              AState.Lock.LeaveWrite;
+            end;
+          end;
+        except
+          on E: Exception do
+            AState.WriterErr := E.ClassName + ': ' + E.Message;
+        end;
+      finally
+        AState.WriterDone.SetEvent;
+      end;
+    end);
+  Result.FreeOnTerminate := False;
+end;
+
+procedure TServicesTests.RWSpinLock_FourReaders_Writer_Not_Starved;
+const
+  CWriteIterations = 50;
+  CTimeoutMs = 5000;
+var
+  LState: TRWStarvationState;
+  LWatch: TStopwatch;
+  LReaders: array[0..3] of TThread;
+  LWriter: TThread;
+  I: Integer;
+  LAllDone: Boolean;
+begin
+  LState := TRWStarvationState.Create;
+  LWatch := TStopwatch.StartNew;
+  for I := 0 to High(LReaders) do
+  begin
+    LReaders[I] := SpawnRWReader(LState, I);
+    LReaders[I].Start;
+  end;
+  LWriter := SpawnRWWriter(LState, LWatch, CWriteIterations);
+  LWriter.Start;
+
+  if LState.WriterDone.WaitFor(RemainingMs(LWatch, CTimeoutMs)) <> wrSignaled then
+  begin
+    { Bounded wait (L-R2-2): leak LState/events/threads on timeout so hung
+      workers are never waited on or freed against live references. }
+    TInterlocked.Exchange(LState.Stop, 1);
+    Assert.Fail('TOasisRWSpinLock writer starved or timed out after 5000ms');
+    Exit;
+  end;
+
+  TInterlocked.Exchange(LState.Stop, 1);
+  LAllDone := True;
+  for I := 0 to High(LReaders) do
+    if LState.ReaderDone[I].WaitFor(RemainingMs(LWatch, CTimeoutMs)) <> wrSignaled then
+      LAllDone := False;
+
+  if not LAllDone then
+  begin
+    Assert.Fail('TOasisRWSpinLock reader thread timed out after 5000ms');
+    Exit;
+  end;
+
+  LWriter.WaitFor;
+  LWriter.Free;
+  for I := 0 to High(LReaders) do
+  begin
+    LReaders[I].WaitFor;
+    LReaders[I].Free;
+  end;
+
+  try
+    Assert.AreEqual('', LState.WriterErr);
+    for I := 0 to High(LReaders) do
+      Assert.AreEqual('', LState.ReaderErr[I]);
+    Assert.AreEqual<Integer>(0, LState.WriterExclusiveViolation,
+      'writer must hold exclusive access with zero active readers');
+    Assert.AreEqual<Integer>(CWriteIterations, LState.WriterEntered);
+  finally
+    LState.Free;
+  end;
 end;
 
 initialization

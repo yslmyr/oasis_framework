@@ -97,6 +97,7 @@ type
     FParent: IEventBus;
     FListeners: TDictionary<TEventKey, TListenerArray>;
     FNextToken: Integer;
+    function CurrentOwnerScope: IEffectScope;
     function AppendListener(const AEvent: TEventKey;
       const AListener: TListener; out AOwner: IEffectScope): Integer;
     function Subscribe(const AEvent: TEventKey;
@@ -195,6 +196,19 @@ begin
   inherited Destroy;
 end;
 
+function TEventBus.CurrentOwnerScope: IEffectScope;
+begin
+  FLock.Enter;
+  try
+    if FThreadOwners.Count = 0 then
+      Result := FOwner
+    else if not FThreadOwners.TryGetValue(OasisCurrentThreadID, Result) then
+      Result := FOwner;
+  finally
+    FLock.Leave;
+  end;
+end;
+
 function TEventBus.AppendListener(const AEvent: TEventKey;
   const AListener: TListener; out AOwner: IEffectScope): Integer;
 var
@@ -241,6 +255,9 @@ var
   LEvent: TEventKey;
   LUnsub: TDisposer;
 begin
+  LOwner := CurrentOwnerScope;
+  if (LOwner <> nil) and (not LOwner.IsActive) then
+    Exit(OasisMakeDisposer(nil));
   LToken := AppendListener(AEvent, AListener, LOwner);
   { Capture the bus as its INTERFACE so the cleanup keeps it alive even if the
     bus variable is released before the owning scope (bus<->scope cycle is
@@ -341,6 +358,8 @@ begin
     on E: EOasisEventError do
       for LMsg in E.Messages do
         LErrors.Add(LMsg);
+    on E: Exception do
+      LErrors.Add(E);
   end;
   if LErrors.HasErrors then
     raise EOasisEventError.Create(LErrors.ToArray);

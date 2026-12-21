@@ -118,7 +118,9 @@ var
 begin
   if not FValues.TryGetValue(APluginName, LSection) then
   begin
-    LSection := TDictionary<string, string>.Create;
+    { BC-4(4): case-insensitive keys matching plugin-name policy (e.g. "Port"
+      overrides "port"). }
+    LSection := TDictionary<string, string>.Create(TIStringComparer.Ordinal);
     FValues.Add(APluginName, LSection);
   end;
   LSection.AddOrSetValue(AKey, AValue);
@@ -126,16 +128,16 @@ end;
 
 function TConfigImpl.Disabled(const APluginName: string): Boolean;
 begin
-  Result := FDisabled.ContainsKey(APluginName) and FDisabled[APluginName];
+  if not FDisabled.TryGetValue(APluginName, Result) then
+    Result := False;
 end;
 
 function TConfigImpl.Value(const APluginName, AKey, ADefault: string): string;
 var
   LSection: TDictionary<string, string>;
 begin
-  if FValues.TryGetValue(APluginName, LSection) and LSection.ContainsKey(AKey) then
-    Result := LSection[AKey]
-  else
+  if (not FValues.TryGetValue(APluginName, LSection)) or
+     (not LSection.TryGetValue(AKey, Result)) then
     Result := ADefault;
 end;
 
@@ -191,6 +193,7 @@ end;
 
 procedure TJsonConfigPlugin.Apply(const Ctx: IContext);
 var
+  LBytes: TBytes;
   LVal: TJSONValue;
   LRoot, LEnvSection: TJSONObject;
   LEnvMapVal, LEnvVal: TJSONValue;
@@ -217,7 +220,9 @@ var
     begin
       LPair := LPlugins.Pairs[I];
       if not (LPair.JsonValue is TJSONObject) then
-        Continue;
+        raise EOasisConfigError.CreateFmt(
+          'Config section for plugin "%s" must be a JSON object',
+          [LPair.JsonString.Value]);
       LConfigObj := LPair.JsonValue as TJSONObject;
       LDisabledVal := LConfigObj.FindValue('disabled');
       if LDisabledVal <> nil then
@@ -258,7 +263,9 @@ begin
   LVal := nil;
   try
     try
-      LVal := TJSONObject.ParseJsonValue(TFile.ReadAllText(FPath, TEncoding.UTF8));
+      { L-2: Parse UTF-8 bytes directly; offset 0 tolerates an optional BOM. }
+      LBytes := TFile.ReadAllBytes(FPath);
+      LVal := TJSONObject.ParseJSONValue(LBytes, 0, True);
     except
       on E: Exception do
         raise EOasisConfigError.CreateFmt('Config file cannot be read: %s (%s)', [FPath, E.Message]);

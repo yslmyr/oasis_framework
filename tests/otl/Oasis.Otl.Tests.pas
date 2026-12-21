@@ -48,6 +48,15 @@ type
 
     [Test]
     procedure OasisCopyArgs_Cross_Thread_Read_Regression;
+
+    [Test]
+    procedure RemoveAsyncListener_Missing_Token_Is_Safe_NoOp;
+
+    [Test]
+    procedure OnAsync_Disposed_Scope_Returns_NoOp_Disposer;
+
+    [Test]
+    procedure OnAsync_Reentrant_IsActive_Does_Not_Deadlock;
   end;
 
 implementation
@@ -681,6 +690,146 @@ begin
     LObj.Free;
     LLock.Free;
   end;
+end;
+
+procedure TOtlEventsTests.RemoveAsyncListener_Missing_Token_Is_Safe_NoOp;
+var
+  LScope: IEffectScope;
+  LBus: IAsyncEventBus;
+  LLock: TCriticalSection;
+  LCount: Integer;
+begin
+  LCount := 0;
+  LLock := TCriticalSection.Create;
+  try
+    LScope := TEffectScope.Create;
+    LBus := TAsyncEventBus.Create(LScope, nil);
+    { Missing event key }
+    LBus.RemoveAsyncListener('missing', 1);
+
+    { Existing event key, absent tokens }
+    LBus.OnAsync('e',
+      procedure(const A: array of const)
+      begin
+        LLock.Enter;
+        Inc(LCount);
+        LLock.Leave;
+      end);
+    LBus.OnAsync('e',
+      procedure(const A: array of const)
+      begin
+        LLock.Enter;
+        Inc(LCount);
+        LLock.Leave;
+      end);
+    LBus.RemoveAsyncListener('e', 999999);
+    LBus.RemoveAsyncListener('e', -1);
+    Assert.AreEqual(2, LBus.Parallel('e', []));
+    Assert.AreEqual(2, LCount);
+    LScope.Dispose;
+    Assert.AreEqual(0, LBus.Parallel('e', []));
+  finally
+    LLock.Free;
+  end;
+end;
+
+procedure TOtlEventsTests.OnAsync_Disposed_Scope_Returns_NoOp_Disposer;
+var
+  LScope: IEffectScope;
+  LBus: IAsyncEventBus;
+  LDisp: TDisposer;
+  LCalled: Boolean;
+begin
+  LCalled := False;
+  LScope := TEffectScope.Create;
+  LScope.Dispose;
+  LBus := TAsyncEventBus.Create(LScope, nil);
+  LDisp := LBus.OnAsync('e',
+    procedure(const A: array of const)
+    begin
+      LCalled := True;
+    end);
+  Assert.IsTrue(Assigned(LDisp));
+  LDisp();
+  LDisp();
+  Assert.AreEqual(0, LBus.Parallel('e', []));
+  Assert.IsFalse(LCalled);
+end;
+
+type
+  TReenterIsActiveOtlScope = class(TInterfacedObject, IEffectScope)
+  strict private
+    FOnIsActive: TProc;
+  public
+    constructor Create(AOnIsActive: TProc);
+    function IsActive: Boolean;
+    function Add(AEffect: TEffectFn): TDisposer;
+    function AddCleanup(ACleanup: TDisposer): TDisposer;
+    procedure AddDisposable(AObj: IInterface);
+    procedure Dispose;
+  end;
+
+constructor TReenterIsActiveOtlScope.Create(AOnIsActive: TProc);
+begin
+  inherited Create;
+  FOnIsActive := AOnIsActive;
+end;
+
+function TReenterIsActiveOtlScope.IsActive: Boolean;
+begin
+  if Assigned(FOnIsActive) then
+    FOnIsActive();
+  Result := True;
+end;
+
+function TReenterIsActiveOtlScope.Add(AEffect: TEffectFn): TDisposer;
+begin
+  Result := nil;
+end;
+
+function TReenterIsActiveOtlScope.AddCleanup(ACleanup: TDisposer): TDisposer;
+begin
+  Result := nil;
+end;
+
+procedure TReenterIsActiveOtlScope.AddDisposable(AObj: IInterface);
+begin
+end;
+
+procedure TReenterIsActiveOtlScope.Dispose;
+begin
+  FOnIsActive := nil;
+end;
+
+function MakeReenterIsActiveOtlScope(ABus: IAsyncEventBus;
+  AHits: PInteger): IEffectScope;
+begin
+  Result := TReenterIsActiveOtlScope.Create(
+    procedure
+    begin
+      ABus.Parallel('e', []);
+      TInterlocked.Increment(AHits^);
+    end);
+end;
+
+procedure TOtlEventsTests.OnAsync_Reentrant_IsActive_Does_Not_Deadlock;
+begin
+  RunOtlTestWithTimeout('OtlEvents.OnAsync.IsActive',
+    procedure
+    var
+      LBus: IAsyncEventBus;
+      LScope: IEffectScope;
+      LHits: Integer;
+    begin
+      LHits := 0;
+      LBus := TAsyncEventBus.Create(nil, nil);
+      LScope := MakeReenterIsActiveOtlScope(LBus, @LHits);
+      LBus.SetOwnerScope(LScope);
+      LBus.OnAsync('e', procedure(const A: array of const) begin end);
+      Assert.AreEqual<Integer>(1, TInterlocked.CompareExchange(LHits, 0, 0));
+      LBus.SetOwnerScope(nil);
+      LScope.Dispose;
+    end);
 end;
 
 initialization

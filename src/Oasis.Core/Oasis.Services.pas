@@ -276,6 +276,9 @@ end;
 
 procedure TServiceRegistry.Register(const AGUID: TGUID; AInstance: IInterface);
 begin
+  if AInstance = nil then
+    raise EOasisError.CreateFmt(
+      'Service instance cannot be nil for %s', [GUIDToString(AGUID)]);
   RegisterEntry(skInstance, AGUID, AInstance, nil);
 end;
 
@@ -422,15 +425,13 @@ begin
 end;
 
 function TServiceRegistry.Has(const AGUID: TGUID): Boolean;
-var
-  LEntry: TServiceEntry;
 begin
   { EXISTENCE check only - a factory must NEVER be triggered by Has/DepsSatisfied
     (spec 4.2/F1). For skInstance this is behaviorally identical to the old
     Resolve-based implementation. }
   FLock.EnterRead;
   try
-    Result := FMap.TryGetValue(AGUID, LEntry);
+    Result := FMap.ContainsKey(AGUID);
   finally
     FLock.LeaveRead;
   end;

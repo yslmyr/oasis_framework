@@ -136,9 +136,18 @@ type
 
     [Test]
     procedure MountSource_RollbackSafetyGate_ApplyAndNameFail_And_NonDisposedBlocksUnload;
+
+    [Test]
+    procedure FindZeroArgCtor_Visibility_And_Shadowing;
+
+    [Test]
+    procedure Host_Empty_And_Throwing_PluginName_Defenses;
   end;
 
 implementation
+
+uses
+  System.Rtti;
 
 type
   TFlakyTogglePlugin = class(TOasisPlugin)
@@ -2935,6 +2944,338 @@ begin
     Assert.AreEqual<Integer>(2, LUnloadCalls);
     Assert.AreEqual(fsDisposed, Host.PluginState('boom'));
     Assert.AreEqual<Integer>(0, LAlive);
+    Host.Shutdown;
+  finally
+    Host.Free;
+  end;
+end;
+
+type
+  TCtorBaseZero = class(TInterfacedObject, IPlugin)
+  public
+    constructor Create;
+    function PluginName: string;
+    function Inject: TArray<TGUID>;
+    procedure Apply(const Ctx: IContext);
+  end;
+
+  TCtorDerivedParam = class(TCtorBaseZero)
+  public
+    constructor Create(const AArg: string);
+  end;
+
+  TCtorDerivedSub = class(TCtorDerivedParam)
+  end;
+
+  TCtorDerivedZero = class(TCtorBaseZero)
+  end;
+
+  TCtorDerivedBoth = class(TCtorBaseZero)
+  public
+    constructor Create; overload;
+    constructor Create(const AArg: string); overload;
+  end;
+
+{$RTTI EXPLICIT METHODS([vcPrivate, vcProtected, vcPublic, vcPublished])}
+  TCtorPrivateZero = class(TInterfacedObject, IPlugin)
+  strict private
+    constructor Create;
+  public
+    class function MakeForTest: IPlugin;
+    function PluginName: string;
+    function Inject: TArray<TGUID>;
+    procedure Apply(const Ctx: IContext);
+  end;
+
+  TCtorProtectedZero = class(TInterfacedObject, IPlugin)
+  strict protected
+    constructor Create;
+  public
+    class function MakeForTest: IPlugin;
+    function PluginName: string;
+    function Inject: TArray<TGUID>;
+    procedure Apply(const Ctx: IContext);
+  end;
+
+  TCtorDerivedPrivateZero = class(TCtorBaseZero)
+  strict private
+    constructor Create;
+  public
+    class function MakeForTest: IPlugin;
+  end;
+
+  TCtorDerivedProtectedParam = class(TCtorBaseZero)
+  strict protected
+    constructor Create(const AArg: string);
+  public
+    class function MakeForTest: IPlugin;
+  end;
+{$RTTI EXPLICIT METHODS([vcPublic, vcPublished])}
+
+  TEmptyNamePlugin = class(TOasisPlugin)
+  public
+    constructor Create;
+    function PluginName: string; override;
+    procedure Apply(const Ctx: IContext); override;
+  end;
+
+  TEmptyNameLoader = class(TInterfacedObject, IPluginLoader)
+  strict private
+    FUnloadCount: PInteger;
+  public
+    constructor Create(AUnloadCount: PInteger);
+    function Kind: string;
+    function Load(const ASource: string): TPluginFactory;
+    procedure Unload(const AFactory: TPluginFactory);
+  end;
+
+  TFlipBadNamePendingPlugin = class(TOasisPlugin)
+  strict private
+    FRaiseName: PBoolean;
+  public
+    constructor Create(const AName: string; ARaiseName: PBoolean);
+    function PluginName: string; override;
+    procedure Apply(const Ctx: IContext); override;
+  end;
+
+constructor TCtorBaseZero.Create;
+begin
+  inherited Create;
+end;
+
+function TCtorBaseZero.PluginName: string;
+begin
+  Result := 'ctor-base';
+end;
+
+function TCtorBaseZero.Inject: TArray<TGUID>;
+begin
+  Result := nil;
+end;
+
+procedure TCtorBaseZero.Apply(const Ctx: IContext);
+begin
+end;
+
+constructor TCtorDerivedParam.Create(const AArg: string);
+begin
+  inherited Create;
+end;
+
+constructor TCtorDerivedBoth.Create;
+begin
+  inherited Create;
+end;
+
+constructor TCtorDerivedBoth.Create(const AArg: string);
+begin
+  inherited Create;
+end;
+
+constructor TCtorPrivateZero.Create;
+begin
+  inherited Create;
+end;
+
+class function TCtorPrivateZero.MakeForTest: IPlugin;
+begin
+  Result := TCtorPrivateZero.Create;
+end;
+
+function TCtorPrivateZero.PluginName: string;
+begin
+  Result := 'ctor-priv';
+end;
+
+function TCtorPrivateZero.Inject: TArray<TGUID>;
+begin
+  Result := nil;
+end;
+
+procedure TCtorPrivateZero.Apply(const Ctx: IContext);
+begin
+end;
+
+constructor TCtorProtectedZero.Create;
+begin
+  inherited Create;
+end;
+
+class function TCtorProtectedZero.MakeForTest: IPlugin;
+begin
+  Result := TCtorProtectedZero.Create;
+end;
+
+function TCtorProtectedZero.PluginName: string;
+begin
+  Result := 'ctor-prot';
+end;
+
+function TCtorProtectedZero.Inject: TArray<TGUID>;
+begin
+  Result := nil;
+end;
+
+procedure TCtorProtectedZero.Apply(const Ctx: IContext);
+begin
+end;
+
+constructor TCtorDerivedPrivateZero.Create;
+begin
+  inherited Create;
+end;
+
+class function TCtorDerivedPrivateZero.MakeForTest: IPlugin;
+begin
+  Result := TCtorDerivedPrivateZero.Create;
+end;
+
+constructor TCtorDerivedProtectedParam.Create(const AArg: string);
+begin
+  inherited Create;
+end;
+
+class function TCtorDerivedProtectedParam.MakeForTest: IPlugin;
+begin
+  Result := TCtorDerivedProtectedParam.Create('x');
+end;
+
+constructor TEmptyNamePlugin.Create;
+begin
+  inherited Create('tmp');
+end;
+
+function TEmptyNamePlugin.PluginName: string;
+begin
+  Result := '';
+end;
+
+procedure TEmptyNamePlugin.Apply(const Ctx: IContext);
+begin
+end;
+
+constructor TEmptyNameLoader.Create(AUnloadCount: PInteger);
+begin
+  inherited Create;
+  FUnloadCount := AUnloadCount;
+end;
+
+function TEmptyNameLoader.Kind: string;
+begin
+  Result := 'emptyname';
+end;
+
+function TEmptyNameLoader.Load(const ASource: string): TPluginFactory;
+begin
+  Result := function: IPlugin
+            begin
+              Result := TEmptyNamePlugin.Create;
+            end;
+end;
+
+procedure TEmptyNameLoader.Unload(const AFactory: TPluginFactory);
+begin
+  if FUnloadCount <> nil then
+    Inc(FUnloadCount^);
+end;
+
+constructor TFlipBadNamePendingPlugin.Create(const AName: string;
+  ARaiseName: PBoolean);
+begin
+  inherited Create(AName);
+  FRaiseName := ARaiseName;
+  AddInject(IGreeter);
+end;
+
+function TFlipBadNamePendingPlugin.PluginName: string;
+begin
+  if (FRaiseName <> nil) and FRaiseName^ then
+    raise Exception.Create('flip-name-boom');
+  Result := inherited PluginName;
+end;
+
+procedure TFlipBadNamePendingPlugin.Apply(const Ctx: IContext);
+begin
+end;
+
+procedure THostTests.FindZeroArgCtor_Visibility_And_Shadowing;
+var
+  LCtx: TRttiContext;
+  LInProc: TInProcPluginLoader;
+  LLoader: IPluginLoader;
+begin
+  LCtx := TRttiContext.Create;
+  try
+    Assert.IsNotNull(FindZeroArgCtor(LCtx.GetType(TCtorBaseZero)), 'base zero-arg');
+    Assert.IsNull(FindZeroArgCtor(LCtx.GetType(TCtorDerivedParam)),
+      'base zero-arg must not shadow derived parameterized ctor');
+    Assert.IsNull(FindZeroArgCtor(LCtx.GetType(TCtorDerivedSub)),
+      'subclass of derived parameterized ctor must remain nil');
+    Assert.IsNotNull(FindZeroArgCtor(LCtx.GetType(TCtorDerivedZero)),
+      'subclass without declared ctor inherits base zero-arg');
+    Assert.IsNotNull(FindZeroArgCtor(LCtx.GetType(TCtorDerivedBoth)),
+      'derived declaring both overloads keeps public zero-arg');
+    Assert.IsNull(FindZeroArgCtor(LCtx.GetType(TCtorPrivateZero)),
+      'private zero-arg ctor must be rejected');
+    Assert.IsNull(FindZeroArgCtor(LCtx.GetType(TCtorProtectedZero)),
+      'protected zero-arg ctor must be rejected');
+    Assert.IsNull(FindZeroArgCtor(LCtx.GetType(TCtorDerivedPrivateZero)),
+      'derived private ctor must hide base public zero-arg');
+    Assert.IsNull(FindZeroArgCtor(LCtx.GetType(TCtorDerivedProtectedParam)),
+      'derived protected parameterized ctor must hide base public zero-arg');
+  finally
+    LCtx.Free;
+  end;
+
+  { Reference test factory helpers so no H2219 hints are emitted }
+  Assert.IsNotNull(TCtorPrivateZero.MakeForTest);
+  Assert.IsNotNull(TCtorProtectedZero.MakeForTest);
+  Assert.IsNotNull(TCtorDerivedPrivateZero.MakeForTest);
+  Assert.IsNotNull(TCtorDerivedProtectedParam.MakeForTest);
+
+  LInProc := TInProcPluginLoader.Create;
+  LLoader := LInProc;
+  LInProc.Register('dz', TCtorDerivedZero);
+  LInProc.Register('db', TCtorDerivedBoth);
+  Assert.WillRaise(
+    procedure begin LInProc.Register('dp', TCtorDerivedParam); end,
+    EOasisLoaderError);
+  Assert.WillRaise(
+    procedure begin LInProc.Register('pv', TCtorPrivateZero); end,
+    EOasisLoaderError);
+  LLoader := nil;
+end;
+
+procedure THostTests.Host_Empty_And_Throwing_PluginName_Defenses;
+var
+  Host: THost;
+  LUnloadCount: Integer;
+  LRaiseName: Boolean;
+  LPending: TArray<string>;
+begin
+  LUnloadCount := 0;
+  LRaiseName := False;
+  Host := THost.Create;
+  try
+    Assert.AreEqual(fsDisposed, Host.PluginState(''));
+    Assert.IsFalse(Host.Unload(''));
+
+    Host.Use(TEmptyNameLoader.Create(@LUnloadCount));
+    Assert.WillRaise(
+      procedure begin Host.Mount('emptyname:x'); end,
+      EOasisLoaderError);
+    Assert.AreEqual<Integer>(1, LUnloadCount);
+
+    Host.Mount(TFlipBadNamePendingPlugin.Create('flip-bad', @LRaiseName));
+    Assert.AreEqual(fsPending, Host.PluginState('flip-bad'));
+    LRaiseName := True;
+    LPending := Host.PendingPlugins;
+    Assert.AreEqual<Integer>(1, Integer(Length(LPending)));
+    Assert.AreEqual('', LPending[0]);
+    Assert.AreEqual(fsDisposed, Host.PluginState('other'));
+    Assert.IsFalse(Host.Unload('other'));
+    LRaiseName := False;
+    Assert.IsTrue(Host.Unload('flip-bad'));
     Host.Shutdown;
   finally
     Host.Free;

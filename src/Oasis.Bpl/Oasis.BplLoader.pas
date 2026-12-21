@@ -91,6 +91,9 @@ function TBplFactorySlot.CreatePlugin: IPlugin;
 var
   LFact: IOasisPluginFactory;
 begin
+  { N-4: defensive guard (unreachable under constructor invariant (c)). }
+  if FLock = nil then
+    raise EOasisLoaderError.Create('BPL plugin factory has been unloaded');
   FLock.Enter;
   try
     LFact := FFact;
@@ -107,14 +110,25 @@ var
   LFact: IOasisPluginFactory;
   LOwned: TObject;
 begin
-  FLock.Enter;
-  try
+  { N-4: defensive guard (unreachable under constructor invariant (c)). }
+  if FLock = nil then
+  begin
     LFact := FFact;
     LOwned := FOwnedObj;
     FFact := nil;
     FOwnedObj := nil;
-  finally
-    FLock.Leave;
+  end
+  else
+  begin
+    FLock.Enter;
+    try
+      LFact := FFact;
+      LOwned := FOwnedObj;
+      FFact := nil;
+      FOwnedObj := nil;
+    finally
+      FLock.Leave;
+    end;
   end;
   { Release interface reference first, then free any non-refcounted factory
     object OUTSIDE FLock and strictly before UnloadPackage. }

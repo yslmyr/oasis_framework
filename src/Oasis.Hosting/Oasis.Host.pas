@@ -97,6 +97,12 @@ type
       explicitly by callers / non-main-thread hosts. }
     procedure Reconcile;
     procedure Start;
+    { Shuts down the host on the owning thread: emits EV_HOST_STOPPING (when
+      started), detaches host callbacks, disposes the root context, and clears
+      FPending/FMounted/FLoaded. Clearing FLoaded deliberately does NOT call
+      Loader.Unload - loaded BPL packages remain permanently resident for the
+      process lifetime (call Host.Unload explicitly before Shutdown if package
+      unloading is required). }
     procedure Shutdown;
     function  PendingPlugins: TArray<string>;
     function  FailedPlugins: TArray<string>;
@@ -108,6 +114,21 @@ type
   end;
 
 implementation
+
+uses
+  Oasis.Spin;
+
+function SafePluginName(const APlugin: IPlugin): string;
+begin
+  if APlugin = nil then
+    Exit('');
+  try
+    Result := APlugin.PluginName;
+  except
+    on Exception do
+      Result := '';
+  end;
+end;
 
 type
   { Unit-level main-thread dispatcher for off-thread ServiceAdded/Removed events.
@@ -263,7 +284,7 @@ const
 constructor THost.Create;
 begin
   inherited Create;
-  FOwnerThreadID := TThread.CurrentThread.ThreadID;
+  FOwnerThreadID := OasisCurrentThreadID;
   FRoot := TContext.Create('host');
   FLoaders := TList<IPluginLoader>.Create;
   FPending := TList<IPlugin>.Create;
@@ -310,17 +331,23 @@ end;
 
 procedure THost.CheckOwnerThread;
 begin
-  if TThread.CurrentThread.ThreadID <> FOwnerThreadID then
+  if OasisCurrentThreadID <> FOwnerThreadID then
     raise EOasisError.Create('Host lifecycle operations must run on the owning thread');
 end;
 
 function THost.IsPendingLocked(const AName: string): Boolean;
 var
   I: Integer;
+  LName: string;
 begin
+  if AName = '' then
+    Exit(False);
   for I := 0 to FPending.Count - 1 do
-    if SameText(FPending[I].PluginName, AName) then
+  begin
+    LName := SafePluginName(FPending[I]);
+    if (LName <> '') and SameText(LName, AName) then
       Exit(True);
+  end;
   Result := False;
 end;
 
@@ -569,7 +596,7 @@ procedure THost.OnServiceAdded(const AGUID: TGUID);
 var
   LQueue: Boolean;
 begin
-  if TThread.CurrentThread.ThreadID = FOwnerThreadID then
+  if OasisCurrentThreadID = FOwnerThreadID then
   begin
     if not FShuttingDown then
       RescanPending;
@@ -593,11 +620,12 @@ var
   LSnap: TList<IPlugin>;
   I: Integer;
   LPlugin: IPlugin;
+  LName: string;
   LGUID: TGUID;
   LDeps: TArray<TGUID>;
   LState: TFiberState;
 begin
-  if FShuttingDown then
+  if FShuttingDown or (FMounted.Count = 0) then
     Exit;
   { Snapshot then act outside any list mutation: Unload disposes the dependent's
     fiber, which unregisters ITS services, re-entering this handler (deeper
@@ -611,7 +639,10 @@ begin
       if FShuttingDown then
         Exit;
       LPlugin := LSnap[I];
-      LState := FRoot.PluginState(LPlugin.PluginName);
+      LName := SafePluginName(LPlugin);
+      if LName = '' then
+        Continue;
+      LState := FRoot.PluginState(LName);
       if LState = fsDisposed then
       begin
         FMounted.Remove(LPlugin);
@@ -625,7 +656,7 @@ begin
       except
         on E: Exception do
         begin
-          RecordFailure(LPlugin.PluginName, E.Message, False);
+          RecordFailure(LName, E.Message, False);
           Continue;
         end;
       end;
@@ -637,7 +668,7 @@ begin
           { Provider vanished: deactivate the dependent (fiber unload -> its own
             services unregister -> deeper cascade) and requeue it; it re-activates
             when the dependency is registered again. }
-          if FRoot.Unload(LPlugin.PluginName) then
+          if FRoot.Unload(LName) then
           begin
             FMounted.Remove(LPlugin);
             FPendingLock.Enter;
@@ -661,7 +692,7 @@ var
   I: Integer;
   LSeen, LQueue: Boolean;
 begin
-  if TThread.CurrentThread.ThreadID = FOwnerThreadID then
+  if OasisCurrentThreadID = FOwnerThreadID then
   begin
     if not FShuttingDown then
       CascadeServiceRemoved(AGUID);
@@ -781,8 +812,13 @@ begin
   APlugin := ResolvePluginBinding(ASource, ALoader, AFactory);
   try
     APluginName := APlugin.PluginName;
-    if APluginName <> '' then
-      UniqueString(APluginName);
+    if APluginName = '' then
+    begin
+      APlugin := nil;
+      AErrMsg := Format('Plugin "%s" returned an empty plugin name', [ASource]);
+      Exit(False);
+    end;
+    UniqueString(APluginName);
     Result := True;
   except
     on E: Exception do
@@ -919,18 +955,24 @@ function THost.DetachPlugin(const APluginName: string;
   out ABindings: TArray<TLoadedBinding>): Boolean;
 var
   I, LCount, LPasses: Integer;
+  LName: string;
 begin
   Result := False;
   SetLength(ABindings, 0);
+  if APluginName = '' then
+    Exit;
 
   FPendingLock.Enter;
   try
     for I := FPending.Count - 1 downto 0 do
-      if SameText(FPending[I].PluginName, APluginName) then
+    begin
+      LName := SafePluginName(FPending[I]);
+      if (LName <> '') and SameText(LName, APluginName) then
       begin
         FPending.Delete(I);
         Result := True;
       end;
+    end;
     for I := FFailed.Count - 1 downto 0 do
       if SameText(FFailed[I].Name, APluginName) then
       begin
@@ -959,22 +1001,29 @@ begin
   end;
 
   for I := FMounted.Count - 1 downto 0 do
-    if SameText(FMounted[I].PluginName, APluginName) then
+  begin
+    LName := SafePluginName(FMounted[I]);
+    if (LName <> '') and SameText(LName, APluginName) then
     begin
       FMounted.Delete(I);
       Result := True;
     end;
+  end;
 
   LCount := 0;
-  for I := FLoaded.Count - 1 downto 0 do
-    if SameText(FLoaded[I].PluginName, APluginName) then
-    begin
-      SetLength(ABindings, LCount + 1);
-      ABindings[LCount] := FLoaded[I];
-      Inc(LCount);
-      FLoaded.Delete(I);
-      Result := True;
-    end;
+  if FLoaded.Count > 0 then
+  begin
+    SetLength(ABindings, FLoaded.Count);
+    for I := FLoaded.Count - 1 downto 0 do
+      if SameText(FLoaded[I].PluginName, APluginName) then
+      begin
+        ABindings[LCount] := FLoaded[I];
+        Inc(LCount);
+        FLoaded.Delete(I);
+        Result := True;
+      end;
+    SetLength(ABindings, LCount);
+  end;
 end;
 
 procedure THost.FlushDeferredUnloads;
@@ -1184,6 +1233,8 @@ begin
       FPendingLock.Leave;
     end;
     FMounted.Clear;
+    { Deliberately does not call Loader.Unload: BPL packages stay resident for
+      the lifetime of the process (use Host.Unload before Shutdown to unload). }
     FLoaded.Clear;
     if FActivateDepth = 0 then
       FlushDeferredUnloads;
@@ -1199,7 +1250,7 @@ begin
   try
     SetLength(Result, FPending.Count);
     for I := 0 to FPending.Count - 1 do
-      Result[I] := FPending[I].PluginName;
+      Result[I] := SafePluginName(FPending[I]);
   finally
     FPendingLock.Leave;
   end;
@@ -1207,14 +1258,19 @@ end;
 
 function THost.PluginState(const APluginName: string): TFiberState;
 var
-  LPending: TArray<string>;
-  I: Integer;
+  LPending: Boolean;
 begin
   CheckOwnerThread;
-  LPending := PendingPlugins;
-  for I := 0 to Length(LPending) - 1 do
-    if SameText(LPending[I], APluginName) then
-      Exit(fsPending);
+  if APluginName = '' then
+    Exit(fsDisposed);
+  FPendingLock.Enter;
+  try
+    LPending := IsPendingLocked(APluginName);
+  finally
+    FPendingLock.Leave;
+  end;
+  if LPending then
+    Exit(fsPending);
   Result := FRoot.PluginState(APluginName);
 end;
 

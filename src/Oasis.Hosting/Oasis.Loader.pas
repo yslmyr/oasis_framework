@@ -51,27 +51,30 @@ uses
 
 function FindZeroArgCtor(const AType: TRttiType): TRttiMethod;
 var
+  LClassType: TRttiType;
   LM: TRttiMethod;
-  LHasCustomParamCtor: Boolean;
+  LHasAnyCtor: Boolean;
 begin
+  { BC-5(4): Walk from the most-derived class upward so a base parameterless
+    constructor cannot shadow a derived parameterized or non-public constructor.
+    Only mvPublic/mvPublished parameterless constructors are accepted. }
   Result := nil;
-  if AType = nil then
-    Exit;
-  LHasCustomParamCtor := False;
-  for LM in AType.GetMethods('Create') do
-    if LM.IsConstructor then
-    begin
-      if Length(LM.GetParameters) = 0 then
+  LClassType := AType;
+  while LClassType <> nil do
+  begin
+    LHasAnyCtor := False;
+    for LM in LClassType.GetDeclaredMethods do
+      if LM.IsConstructor and SameText(LM.Name, 'Create') then
       begin
-        if Result = nil then
-          Result := LM;
-      end
-      else if (LM.Parent <> nil) and (LM.Parent.Handle <> TypeInfo(TObject)) then
-        LHasCustomParamCtor := True;
-    end;
-  if (Result <> nil) and (Result.Parent <> nil) and
-     (Result.Parent.Handle = TypeInfo(TObject)) and LHasCustomParamCtor then
-    Result := nil;
+        LHasAnyCtor := True;
+        if (Length(LM.GetParameters) = 0) and
+           (LM.Visibility in [mvPublic, mvPublished]) then
+          Exit(LM);
+      end;
+    if LHasAnyCtor then
+      Exit(nil);
+    LClassType := LClassType.BaseType;
+  end;
 end;
 
 { TInProcPluginLoader }

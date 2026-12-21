@@ -66,6 +66,7 @@ type
     FAsyncNextToken: Integer;
     FAsyncParent: IAsyncEventBus;
     FBubbleAsync: Boolean;
+    function CurrentAsyncOwnerScope: IEffectScope;
     function AppendAsync(const AEvent: TEventKey;
       const AListener: TAsyncListener; out AOwner: IEffectScope): Integer;
     function SnapshotAsync(const AEvent: TEventKey): TAsyncListenerArray;
@@ -175,6 +176,19 @@ begin
   LOldOwner := nil;
 end;
 
+function TAsyncEventBus.CurrentAsyncOwnerScope: IEffectScope;
+begin
+  FAsyncLock.Enter;
+  try
+    if FAsyncThreadOwners.Count = 0 then
+      Result := FAsyncOwner
+    else if not FAsyncThreadOwners.TryGetValue(OasisCurrentThreadID, Result) then
+      Result := FAsyncOwner;
+  finally
+    FAsyncLock.Leave;
+  end;
+end;
+
 function TAsyncEventBus.AppendAsync(const AEvent: TEventKey;
   const AListener: TAsyncListener; out AOwner: IEffectScope): Integer;
 var
@@ -243,6 +257,11 @@ var
 begin
   if not Assigned(AHandler) then
     raise EOasisError.Create('Async event handler cannot be nil');
+  { L-6: read owner scope under the short spin lock, then check IsActive
+    strictly OUTSIDE FAsyncLock to avoid re-entrant spinlock deadlock. }
+  LOwner := CurrentAsyncOwnerScope;
+  if (LOwner <> nil) and (not LOwner.IsActive) then
+    Exit(OasisMakeDisposer(nil));
   LSelf := Self;   // refcounted keep-alive (cycle broken by owner scope Dispose)
   LEvent := AEvent;
   LListener.Token := 0;
@@ -261,25 +280,33 @@ end;
 procedure TAsyncEventBus.RemoveAsyncListener(const AEvent: TEventKey; AToken: Integer);
 var
   LArr, LNew: TAsyncListenerArray;
-  I, J: Integer;
+  I, J, LFound: Integer;
 begin
   FAsyncLock.Enter;
   try
     if not FAsyncListeners.TryGetValue(AEvent, LArr) then
       Exit;
-    SetLength(LNew, Length(LArr));
-    J := 0;
+    LFound := -1;
     for I := 0 to High(LArr) do
-      if LArr[I].Token <> AToken then
+      if LArr[I].Token = AToken then
       begin
-        LNew[J] := LArr[I];
-        Inc(J);
+        LFound := I;
+        Break;
       end;
-    if J = 0 then
+    if LFound < 0 then
+      Exit;
+    if Length(LArr) = 1 then
       FAsyncListeners.Remove(AEvent)
     else
     begin
-      SetLength(LNew, J);
+      SetLength(LNew, Length(LArr) - 1);
+      J := 0;
+      for I := 0 to High(LArr) do
+        if I <> LFound then
+        begin
+          LNew[J] := LArr[I];
+          Inc(J);
+        end;
       FAsyncListeners.AddOrSetValue(AEvent, LNew);
     end;
   finally
@@ -306,6 +333,7 @@ begin
     LArgs := OasisCopyArgs(AArgs);
     LFutures := TList<IOmniFuture<string>>.Create;
     try
+      LFutures.Capacity := Length(LArr);
       for LListener in LArr do
         LFutures.Add(MakeFuture(LListener.Handler, LArgs));
       for LFut in LFutures do

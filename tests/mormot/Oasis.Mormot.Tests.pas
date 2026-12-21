@@ -36,6 +36,15 @@ type
     function Tick: Integer;
   end;
 
+  INoGuidIntf = interface
+    procedure Ping;
+  end;
+
+  IZeroGuidIntf = interface
+    ['{00000000-0000-0000-0000-000000000000}']
+    procedure Ping;
+  end;
+
   { 计数新建次数（transient 类注册用）。注意：mORMot 对普通 TInterfacedObject
     后代的类注册走 _New_Object → TClass.Create（静态绑定 TObject.Create），
     自定义 constructor 体不会执行——计数钩子必须放在 NewInstance（虚方法，
@@ -69,9 +78,74 @@ type
     [Test] procedure Reverse_Bridge_Resolves_Oasis_Service_Into_Mormot;
     [Test] procedure Reverse_Bridge_Failure_Path_Returns_False;
     [Test] procedure Reverse_Bridge_TryResolve_Overwrite_And_NilGuards_NoLeak;
+    [Test] procedure Guid_Guards_Reject_NoGuid_And_ZeroGuid_Allow_IInterface;
+    [Test] procedure Reverse_Bridge_Nil_Resolved_Instance_Returns_False;
   end;
 
 implementation
+
+uses
+  Oasis.Effects;
+
+type
+  TNilInstanceRegistry = class(TInterfacedObject, IServiceRegistry)
+  public
+    procedure Register(const AGUID: TGUID; AInstance: IInterface);
+    procedure RegisterFactory(const AGUID: TGUID; AFactory: TFunc<IInterface>);
+    procedure RegisterTransient(const AGUID: TGUID; AFactory: TFunc<IInterface>);
+    function Unregister(const AGUID: TGUID): Boolean;
+    function Get(const AGUID: TGUID): IInterface;
+    function Resolve(const AGUID: TGUID; out AInstance: IInterface): Boolean;
+    function Has(const AGUID: TGUID): Boolean;
+    procedure SetOnServiceAdded(AHandler: TServiceAddedEvent);
+    procedure SetOnServiceRemoved(AHandler: TServiceRemovedEvent);
+    procedure SetOwnerScope(AScope: IEffectScope);
+  end;
+
+procedure TNilInstanceRegistry.Register(const AGUID: TGUID; AInstance: IInterface);
+begin
+end;
+
+procedure TNilInstanceRegistry.RegisterFactory(const AGUID: TGUID; AFactory: TFunc<IInterface>);
+begin
+end;
+
+procedure TNilInstanceRegistry.RegisterTransient(const AGUID: TGUID; AFactory: TFunc<IInterface>);
+begin
+end;
+
+function TNilInstanceRegistry.Unregister(const AGUID: TGUID): Boolean;
+begin
+  Result := False;
+end;
+
+function TNilInstanceRegistry.Get(const AGUID: TGUID): IInterface;
+begin
+  Result := nil;
+end;
+
+function TNilInstanceRegistry.Resolve(const AGUID: TGUID; out AInstance: IInterface): Boolean;
+begin
+  AInstance := nil;
+  Result := True;
+end;
+
+function TNilInstanceRegistry.Has(const AGUID: TGUID): Boolean;
+begin
+  Result := True;
+end;
+
+procedure TNilInstanceRegistry.SetOnServiceAdded(AHandler: TServiceAddedEvent);
+begin
+end;
+
+procedure TNilInstanceRegistry.SetOnServiceRemoved(AHandler: TServiceRemovedEvent);
+begin
+end;
+
+procedure TNilInstanceRegistry.SetOwnerScope(AScope: IEffectScope);
+begin
+end;
 
 function TMormotCalcImpl.Add(A, B: Integer): Integer;
 begin
@@ -384,6 +458,102 @@ begin
     end;
   finally
     Ctx.Dispose;
+  end;
+end;
+
+procedure TMormotBridgeTests.Guid_Guards_Reject_NoGuid_And_ZeroGuid_Allow_IInterface;
+var
+  Ctx, FwdCtx: IContext;
+  Res: TOasisResolver;
+  List: TInterfaceResolverList;
+  Bridge: TMormotServicesPlugin;
+  Obj: IInterface;
+begin
+  Ctx := TContext.Create('t');
+  try
+    Res := TOasisResolver.Create(Ctx.Services);
+    try
+      { No-GUID interface must be rejected by both Implements and TryResolve }
+      Obj := nil;
+      Assert.IsFalse(Res.Implements(TypeInfo(INoGuidIntf)));
+      Assert.IsFalse(Res.TryResolve(TypeInfo(INoGuidIntf), Obj));
+      Assert.IsNull(Pointer(Obj));
+
+      { Explicit all-zero GUID interface must be rejected }
+      Assert.IsFalse(Res.Implements(TypeInfo(IZeroGuidIntf)));
+      Assert.IsFalse(Res.TryResolve(TypeInfo(IZeroGuidIntf), Obj));
+      Assert.IsNull(Pointer(Obj));
+
+      { IInterface has a valid non-zero GUID and must NOT be rejected }
+      Ctx.Services.Register(IInterface, TMormotCalcImpl.Create);
+      Assert.IsTrue(Res.Implements(TypeInfo(IInterface)));
+      Assert.IsTrue(Res.TryResolve(TypeInfo(IInterface), Obj));
+      Assert.IsNotNull(Pointer(Obj));
+      Obj := nil;
+    finally
+      Res.Free;
+    end;
+
+    List := TInterfaceResolverList.Create;
+    try
+      Bridge := TMormotServicesPlugin.Create(List, [TypeInfo(INoGuidIntf)], False);
+      try
+        Assert.WillRaise(
+          procedure begin Bridge.Apply(Ctx); end,
+          EOasisError);
+      finally
+        Bridge.Free;
+      end;
+
+      Bridge := TMormotServicesPlugin.Create(List, [TypeInfo(IZeroGuidIntf)], False);
+      try
+        Assert.WillRaise(
+          procedure begin Bridge.Apply(Ctx); end,
+          EOasisError);
+      finally
+        Bridge.Free;
+      end;
+
+      { Forward bridge must accept IInterface without raising }
+      List.Add(TypeInfo(IInterface), TMormotCalcImpl.Create);
+      FwdCtx := TContext.Create('fwd-iintf');
+      try
+        Bridge := TMormotServicesPlugin.Create(List, [TypeInfo(IInterface)], False);
+        try
+          Bridge.Apply(FwdCtx);
+          Obj := FwdCtx.Services.Get(IInterface);
+          Assert.IsNotNull(Pointer(Obj));
+          Obj := nil;
+        finally
+          FwdCtx.Dispose;
+          Bridge.Free;
+        end;
+      finally
+        FwdCtx := nil;
+      end;
+    finally
+      List.Free;
+    end;
+  finally
+    Ctx.Dispose;
+  end;
+end;
+
+procedure TMormotBridgeTests.Reverse_Bridge_Nil_Resolved_Instance_Returns_False;
+var
+  Res: TOasisResolver;
+  Obj: IInterface;
+begin
+  TTrackedCalcImpl.Destroys := 0;
+  Res := TOasisResolver.Create(TNilInstanceRegistry.Create);
+  try
+    { Pre-populate out slot to verify clear + False return + zero leak }
+    Obj := TTrackedCalcImpl.Create;
+    Assert.IsFalse(Res.TryResolve(TypeInfo(IMormotCalc), Obj));
+    Assert.IsNull(Pointer(Obj));
+    Assert.AreEqual<Integer>(1, TTrackedCalcImpl.Destroys);
+  finally
+    Res.Free;
   end;
 end;
 

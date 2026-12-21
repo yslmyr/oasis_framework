@@ -116,10 +116,13 @@ var
   F: TRttiField;
   A: TCustomAttribute;
   Guid: TGUID;
+  LData: PTypeData;
   HasAttr: Boolean;
-  Count: Integer;
+  Count, LCap: Integer;
   Cached, NewEntry: TInjectCacheEntry;
 begin
+  if APluginClass = nil then
+    Exit(nil);
   FLock.Enter;
   try
     if (FMap <> nil) and FMap.TryGetValue(APluginClass, Cached) then
@@ -129,6 +132,7 @@ begin
   end;
   { scan outside the lock; only plain data is cached }
   Count := 0;
+  LCap := 0;
   SetLength(Result, 0);
   Ctx := TRttiContext.Create;
   try
@@ -150,17 +154,26 @@ begin
           raise EOasisInjectError.CreateFmt(
             '[Inject] field %s.%s is not an interface type',
             [APluginClass.ClassName, F.Name]);
-        Guid := GetTypeData(F.FieldType.Handle).Guid;
-        if Guid = TGUID.Empty then
+        LData := GetTypeData(F.FieldType.Handle);
+        if (not (ifHasGuid in LData^.IntfFlags)) or (LData^.Guid = TGUID.Empty) then
           raise EOasisInjectError.CreateFmt(
             '[Inject] field %s.%s has an interface type without a GUID',
             [APluginClass.ClassName, F.Name]);
-        SetLength(Result, Count + 1);
+        Guid := LData^.Guid;
+        if Count = LCap then
+        begin
+          if LCap = 0 then
+            LCap := 4
+          else
+            LCap := LCap * 2;
+          SetLength(Result, LCap);
+        end;
         Result[Count].Name := F.Name;
         Result[Count].Offset := F.Offset;
         Result[Count].Guid := Guid;
         Inc(Count);
       end;
+    SetLength(Result, Count);
   finally
     Ctx.Free;
   end;
@@ -184,7 +197,7 @@ class procedure TInjectClassCache.InvalidateModule(AModule: NativeInt);
 var
   LPair: TPair<TClass, TInjectCacheEntry>;
   LKeys: TArray<TClass>;
-  LCount, I: Integer;
+  LCount, LCap, I: Integer;
 begin
   if AModule = 0 then
     Exit;
@@ -193,11 +206,19 @@ begin
     if FMap = nil then
       Exit;
     LCount := 0;
+    LCap := 0;
     SetLength(LKeys, 0);
     for LPair in FMap do
       if LPair.Value.ModuleHandle = AModule then
       begin
-        SetLength(LKeys, LCount + 1);
+        if LCount = LCap then
+        begin
+          if LCap = 0 then
+            LCap := 4
+          else
+            LCap := LCap * 2;
+          SetLength(LKeys, LCap);
+        end;
         LKeys[LCount] := LPair.Key;
         Inc(LCount);
       end;
@@ -257,6 +278,8 @@ var
 begin
   if APlugin = nil then
     Exit;
+  if ARegistry = nil then
+    raise EOasisInjectError.Create('TOasisInjector.Populate: service registry cannot be nil');
   Fields := TInjectClassCache.FieldsFor(APlugin.ClassType);
   LWritten := 0;
   try
@@ -265,6 +288,10 @@ begin
       if not ARegistry.Resolve(Fields[I].Guid, LInst) then
         raise EOasisInjectError.CreateFmt(
           'Inject failed: service %s not found for %s.%s',
+          [GUIDToString(Fields[I].Guid), APlugin.ClassType.ClassName, Fields[I].Name]);
+      if LInst = nil then
+        raise EOasisInjectError.CreateFmt(
+          'Inject failed: service %s resolved to nil for %s.%s',
           [GUIDToString(Fields[I].Guid), APlugin.ClassType.ClassName, Fields[I].Name]);
       if not Supports(LInst, Fields[I].Guid, LConv) then
         raise EOasisInjectError.CreateFmt(
@@ -299,6 +326,8 @@ var
   Fields: TArray<TInjectFieldInfo>;
   I: Integer;
 begin
+  if APluginClass = nil then
+    Exit(nil);
   Fields := TInjectClassCache.FieldsFor(APluginClass);
   SetLength(Result, Length(Fields));
   for I := 0 to Length(Fields) - 1 do
@@ -353,7 +382,12 @@ begin
     raise EOasisInjectError.CreateFmt(
       'TOasisDI.TryNeed<%s>: interface type has no GUID', [GetTypeName(LInfo)]);
   LGuid := LData^.Guid;
+  if LGuid = TGUID.Empty then
+    raise EOasisInjectError.CreateFmt(
+      'TOasisDI.TryNeed<%s>: interface type has an empty GUID', [GetTypeName(LInfo)]);
   if not ARegistry.Resolve(LGuid, LInst) then
+    Exit(False);
+  if LInst = nil then
     Exit(False);
   Result := Supports(LInst, LGuid, AService);
 end;

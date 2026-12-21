@@ -54,6 +54,12 @@ type
 
     [Test]
     procedure RemoveListener_Missing_And_Existing_Tokens_And_EmitValue;
+
+    [Test]
+    procedure Bail_Parent_NonOasisEventError_Is_Isolated_And_Aggregated;
+
+    [Test]
+    procedure Subscribe_With_Disposed_OwnerScope_Returns_NoOp_And_IsActive_Runs_LockFree;
   end;
 
 implementation
@@ -673,6 +679,294 @@ begin
   finally
     LTrace.Free;
   end;
+end;
+
+type
+  TFailingBailParent = class(TInterfacedObject, IEventBus)
+  public
+    function On(const AEvent: TEventKey; AHandler: TEventHandler): TDisposer;
+    function OnWaterfall(const AEvent: TEventKey;
+      AHandler: TWaterfallHandler): TDisposer;
+    function OnBail(const AEvent: TEventKey; AHandler: TBailHandler): TDisposer;
+    function OnValue(const AEvent: TEventKey; AHandler: TValueHandler): TDisposer;
+    procedure Emit(const AEvent: TEventKey; const AArgs: array of const);
+    procedure Serial(const AEvent: TEventKey; const AArgs: array of const);
+    function Waterfall(const AEvent: TEventKey;
+      const AArgs: array of const): Boolean;
+    function Bail(const AEvent: TEventKey; const AArgs: array of const): TValue;
+    procedure EmitValue(const AEvent: TEventKey; const AValue: TValue);
+    procedure RemoveListener(const AEvent: TEventKey; AToken: Integer);
+    procedure SetOwnerScope(AScope: IEffectScope);
+  end;
+
+  TProbeActiveScope = class(TInterfacedObject, IEffectScope)
+  strict private
+    FActive: Boolean;
+    FOnIsActive: TProc;
+  public
+    constructor Create(AActive: Boolean; AOnIsActive: TProc);
+    function IsActive: Boolean;
+    function Add(AEffect: TEffectFn): TDisposer;
+    function AddCleanup(ACleanup: TDisposer): TDisposer;
+    procedure AddDisposable(AObj: IInterface);
+    procedure Dispose;
+  end;
+
+function TFailingBailParent.On(const AEvent: TEventKey;
+  AHandler: TEventHandler): TDisposer;
+begin
+  Result := OasisMakeDisposer(nil);
+end;
+
+function TFailingBailParent.OnWaterfall(const AEvent: TEventKey;
+  AHandler: TWaterfallHandler): TDisposer;
+begin
+  Result := OasisMakeDisposer(nil);
+end;
+
+function TFailingBailParent.OnBail(const AEvent: TEventKey;
+  AHandler: TBailHandler): TDisposer;
+begin
+  Result := OasisMakeDisposer(nil);
+end;
+
+function TFailingBailParent.OnValue(const AEvent: TEventKey;
+  AHandler: TValueHandler): TDisposer;
+begin
+  Result := OasisMakeDisposer(nil);
+end;
+
+procedure TFailingBailParent.Emit(const AEvent: TEventKey;
+  const AArgs: array of const);
+begin
+end;
+
+procedure TFailingBailParent.Serial(const AEvent: TEventKey;
+  const AArgs: array of const);
+begin
+end;
+
+function TFailingBailParent.Waterfall(const AEvent: TEventKey;
+  const AArgs: array of const): Boolean;
+begin
+  Result := True;
+end;
+
+function TFailingBailParent.Bail(const AEvent: TEventKey;
+  const AArgs: array of const): TValue;
+begin
+  raise EInvalidOpException.Create('parent-bail-boom');
+end;
+
+procedure TFailingBailParent.EmitValue(const AEvent: TEventKey;
+  const AValue: TValue);
+begin
+end;
+
+procedure TFailingBailParent.RemoveListener(const AEvent: TEventKey;
+  AToken: Integer);
+begin
+end;
+
+procedure TFailingBailParent.SetOwnerScope(AScope: IEffectScope);
+begin
+end;
+
+constructor TProbeActiveScope.Create(AActive: Boolean; AOnIsActive: TProc);
+begin
+  inherited Create;
+  FActive := AActive;
+  FOnIsActive := AOnIsActive;
+end;
+
+function TProbeActiveScope.IsActive: Boolean;
+begin
+  if Assigned(FOnIsActive) then
+    FOnIsActive();
+  Result := FActive;
+end;
+
+function TProbeActiveScope.Add(AEffect: TEffectFn): TDisposer;
+begin
+  Result := OasisMakeDisposer(nil);
+end;
+
+function TProbeActiveScope.AddCleanup(ACleanup: TDisposer): TDisposer;
+begin
+  Result := OasisMakeDisposer(nil);
+end;
+
+procedure TProbeActiveScope.AddDisposable(AObj: IInterface);
+begin
+end;
+
+procedure TProbeActiveScope.Dispose;
+begin
+  FActive := False;
+end;
+
+procedure TEventsTests.Bail_Parent_NonOasisEventError_Is_Isolated_And_Aggregated;
+var
+  LParent, LChild: IEventBus;
+  LD1: TDisposer;
+  LRaised, LHasChild, LHasParent: Boolean;
+  LMsg: string;
+begin
+  LParent := TFailingBailParent.Create;
+  LChild := TEventBus.Create(nil, LParent);
+
+  { Subcase A: non-matching child + non-EOasisEventError from parent }
+  LD1 := LChild.OnBail('ev',
+    function(const A: array of const): TValue
+    begin
+      Result := False;
+    end);
+  LRaised := False;
+  LHasParent := False;
+  try
+    LChild.Bail('ev', []);
+  except
+    on E: EOasisEventError do
+    begin
+      LRaised := True;
+      for LMsg in E.Messages do
+        if Pos('parent-bail-boom', LMsg) > 0 then
+          LHasParent := True;
+    end;
+  end;
+  Assert.IsTrue(LRaised, 'Bail must wrap parent non-EOasisEventError in EOasisEventError');
+  Assert.IsTrue(LHasParent, 'aggregated error must include parent message');
+  LD1();
+
+  { Subcase B: throwing child + non-EOasisEventError from parent }
+  LD1 := LChild.OnBail('ev',
+    function(const A: array of const): TValue
+    begin
+      raise Exception.Create('child-bail-boom');
+    end);
+  LRaised := False;
+  LHasChild := False;
+  LHasParent := False;
+  try
+    LChild.Bail('ev', []);
+  except
+    on E: EOasisEventError do
+    begin
+      LRaised := True;
+      Assert.AreEqual<Integer>(2, Length(E.Messages));
+      for LMsg in E.Messages do
+      begin
+        if Pos('child-bail-boom', LMsg) > 0 then
+          LHasChild := True;
+        if Pos('parent-bail-boom', LMsg) > 0 then
+          LHasParent := True;
+      end;
+    end;
+  end;
+  Assert.IsTrue(LRaised, 'Bail must aggregate child and parent errors');
+  Assert.IsTrue(LHasChild, 'aggregated error must include child message');
+  Assert.IsTrue(LHasParent, 'aggregated error must include parent message');
+  LD1();
+end;
+
+procedure TEventsTests.Subscribe_With_Disposed_OwnerScope_Returns_NoOp_And_IsActive_Runs_LockFree;
+var
+  LScope, LDefaultScope, LThreadScope: IEffectScope;
+  LBus: IEventBus;
+  LBusObj: TEventBus;
+  D1, D2, D3, D4: TDisposer;
+  LCalls: Integer;
+begin
+  LCalls := 0;
+  LScope := TEffectScope.Create;
+  LBus := TEventBus.Create(LScope, nil);
+  LScope.Dispose;
+
+  D1 := LBus.On('ev',
+    procedure(const A: array of const)
+    begin
+      Inc(LCalls);
+    end);
+  D2 := LBus.OnWaterfall('ev',
+    procedure(const A: array of const; const ANext: TWaterfallNext)
+    begin
+      Inc(LCalls);
+      ANext(A);
+    end);
+  D3 := LBus.OnBail('ev',
+    function(const A: array of const): TValue
+    begin
+      Inc(LCalls);
+      Result := True;
+    end);
+  D4 := LBus.OnValue('ev',
+    procedure(const AValue: TValue)
+    begin
+      Inc(LCalls);
+    end);
+  Assert.IsTrue(Assigned(D1) and Assigned(D2) and Assigned(D3) and Assigned(D4));
+  LBus.Emit('ev', []);
+  Assert.IsTrue(LBus.Waterfall('ev', []));
+  Assert.IsTrue(LBus.Bail('ev', []).IsEmpty);
+  LBus.EmitValue('ev', TValue.From<Integer>(1));
+  Assert.AreEqual<Integer>(0, LCalls, 'disposed owner scope must skip listener registration');
+  D1(); D1();
+  D2(); D2();
+  D3(); D3();
+  D4(); D4();
+
+  { Thread owner disposed while default owner is still active }
+  LDefaultScope := TEffectScope.Create;
+  LThreadScope := TEffectScope.Create;
+  LThreadScope.Dispose;
+  LBusObj := TEventBus.Create(LDefaultScope, nil);
+  LBus := LBusObj;
+  try
+    LBusObj.SetThreadOwnerScope(LThreadScope);
+    D1 := LBus.On('ev',
+      procedure(const A: array of const)
+      begin
+        Inc(LCalls);
+      end);
+    LBus.Emit('ev', []);
+    Assert.AreEqual<Integer>(0, LCalls, 'disposed thread owner scope must skip listener registration');
+    D1();
+    LBusObj.SetThreadOwnerScope(nil);
+  finally
+    LDefaultScope.Dispose;
+  end;
+
+  { Verify IsActive is invoked outside FLock by re-entering the bus inside IsActive }
+  RunEventTestWithTimeout('Events.Subscribe.IsActiveOutsideLock',
+    procedure
+    var
+      LProbeScope: IEffectScope;
+      LProbeBus: IEventBus;
+      LProbed, LHits: Integer;
+      LD: TDisposer;
+    begin
+      LProbed := 0;
+      LHits := 0;
+      LProbeBus := TEventBus.Create(nil, nil);
+      LProbeScope := TProbeActiveScope.Create(False,
+        procedure
+        begin
+          Inc(LProbed);
+          LProbeBus.Emit('probe', []);
+          LProbeBus.RemoveListener('probe', 0);
+        end);
+      LProbeBus.SetOwnerScope(LProbeScope);
+      LD := LProbeBus.On('ev',
+        procedure(const A: array of const)
+        begin
+          Inc(LHits);
+        end);
+      LProbeBus.Emit('ev', []);
+      Assert.AreEqual<Integer>(1, LProbed);
+      Assert.AreEqual<Integer>(0, LHits);
+      LD();
+      LProbeBus.SetOwnerScope(nil);
+    end);
 end;
 
 initialization
